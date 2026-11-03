@@ -77,7 +77,7 @@ try {
   await page.getByRole("button", { name: "关闭", exact: true }).click()
   await page.locator("nav").getByRole("button", { name: /调用记录/ }).click()
   await expect(page.getByRole("heading", { name: "调用记录", exact: true })).toBeVisible()
-  await page.route("**/admin/control/usage", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ usage: [{ accountId: "private-internal-account-id", accountName: "可读账号名称", model: "test", protocol: "verification", status: "completed", inputTokens: 2, outputTokens: 3, durationMs: 1250, createdAt: new Date().toISOString() }] }) }))
+  await page.route("**/admin/control/usage?*", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ usage: [{ accountId: "private-internal-account-id", accountName: "可读账号名称", model: "test", protocol: "verification", status: "completed", inputTokens: 2, outputTokens: 3, durationMs: 1250, createdAt: new Date().toISOString() }] }) }))
   await page.getByRole("button", { name: "刷新", exact: true }).click()
   await expect(page.locator("table").first()).toContainText("可读账号名称")
   await expect(page.locator("table").first()).not.toContainText("private-internal-account-id")
