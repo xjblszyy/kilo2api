@@ -1,0 +1,27 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "autoupdate": false,
+  "share": "disabled",
+  "snapshot": false,
+  // The gateway owns compaction; runtime auto-continue would create extra turns.
+  "compaction": { "auto": false, "prune": false },
+  // Deny every built-in tool by default; each bridge session re-allows only its own MCP tools.
+  "permission": {
+    "*": "deny"
+  },
+  // Models accepted by the ChatGPT/Codex backend but missing from this Kilo release's catalog.
+  "provider": {
+    "openai": {
+      "models": {
+        "gpt-6.1-terra": {
+          "name": "GPT-6.1 Terra",
+          "reasoning": true,
+          "tool_call": true,
+          "attachment": true,
+          "temperature": false,
+          "limit": { "context": 1050000, "output": 128000 }
+        }
+      }
+    }
+  }
+}

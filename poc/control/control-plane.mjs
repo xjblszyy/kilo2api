@@ -1,0 +1,317 @@
+import { createHash } from "node:crypto"
+import { RequestError, sendJSON, sendError } from "./openai.mjs"
+import { normalizeAccountImport, parseProxyImport } from "./imports.mjs"
+
+const failure = (status, code, message) => Object.assign(new RequestError(message), { status, code })
+const identityHash = (id) => createHash("sha256").update(id).digest("hex")
+const object = (body) => {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new RequestError("request must be an object")
+  return body
+}
+
+export function createControlPlane({ store, runtimes, quota, config, defaultProxy, getModels, settingsManager }) {
+  const locks = new Set()
+  const live = new Map()
+  const lastUsed = new Map()
+  const accountView = (account) => ({ ...account, runtime: runtimes.status(account.id) })
+  const assertIdle = (id) => {
+    if (locks.has(id) || runtimes.busy(id) || (live.get(id) ?? 0) > 0) throw failure(409, "account_busy", "account has active requests or authorization")
+  }
+  const exclusive = async (id, work, { cancelAuthorization = false } = {}) => {
+    if (cancelAuthorization) {
+      if (locks.has(id) || (live.get(id) ?? 0) > 0 || runtimes.status(id).active > 0) throw failure(409, "account_busy", "账号正在执行请求，请等待完成后再删除")
+    } else assertIdle(id)
+    locks.add(id)
+    try { return await work() } finally { locks.delete(id) }
+  }
+  const authOptions = async (account) => ({ auth: await runtimes.readAuth(account.id), proxy: account.proxyId ? store.getProxy(account.proxyId, { secret: true }).url : defaultProxy })
+
+  function selectAccount(turn, requestedId) {
+    const model = typeof turn.model === "string" ? turn.model.replace(/^openai\//, "") : config.model
+    if (Array.isArray(config.allowedModels) && !config.allowedModels.includes(model)) throw failure(400, "model_not_allowed", "该模型未在全局模型列表中启用")
+    turn = { ...turn, model }
+    const previous = new Set()
+    if (turn.accountId) previous.add(turn.accountId)
+    if (turn.conversationID) { const bound = store.getAffinity(`conversation:${turn.conversationID}`); if (bound) previous.add(bound) }
+    for (const item of turn.history ?? []) for (const call of item.calls ?? []) {
+      const bound = store.getAffinity(`tool:${call.id}`)
+      if (bound) previous.add(bound)
+    }
+    if (previous.size > 1) throw failure(409, "account_affinity_conflict", "conversation contains bindings to different accounts")
+    if (previous.size) turn = { ...turn, accountId: [...previous][0] }
+    if (requestedId !== undefined && (typeof requestedId !== "string" || requestedId.length > 100)) throw new RequestError("invalid requested account")
+    if (turn.accountId && requestedId && turn.accountId !== requestedId) throw failure(409, "account_affinity_conflict", "continuation is pinned to its original account")
+    const id = turn.accountId ?? requestedId
+    const available = (account) => account.enabled && ["ready", "imported", "legacy"].includes(account.authState) && !locks.has(account.id) && !(runtimes.busy(account.id) && !(runtimes.status(account.id).active > 0))
+    if (id) {
+      const account = store.getAccount(id)
+      if (!available(account)) throw failure(409, "account_unavailable", "the pinned account is disabled, busy or not authorized")
+      if (!turn.quotaProbe && (account.quota?.allowed === false || account.quota?.limitReached === true)) throw failure(429, "account_rate_limited", "the pinned account is quota limited; refresh its quota before retrying")
+      return { ...turn, accountId: account.id }
+    }
+    const accounts = store.listAccounts().filter((account) => available(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
+    accounts.sort((a, b) => (live.get(a.id) ?? 0) - (live.get(b.id) ?? 0) || (lastUsed.get(a.id) ?? 0) - (lastUsed.get(b.id) ?? 0))
+    if (!accounts.length) throw failure(503, "no_available_account", "no enabled authorized account is available")
+    return { ...turn, accountId: accounts[0].id }
+  }
+
+  async function* runTurn(input, options = {}) {
+    if ([...live.values()].reduce((sum, count) => sum + count, 0) >= config.maxConcurrent) {
+      yield { type: "error", status: 429, code: "gateway_busy", message: "所有账号共享的模型并发上限已达到，请稍后重试" }
+      return
+    }
+    const turn = selectAccount(input)
+    const id = turn.accountId, started = Date.now()
+    live.set(id, (live.get(id) ?? 0) + 1)
+    lastUsed.set(id, started)
+    if (turn.conversationID) store.setAffinity(`conversation:${turn.conversationID}`, id)
+    let status = "cancelled", tokens, errorCode = null
+    try {
+      for await (const event of runtimes.runTurn(id, turn, options)) {
+        if (event.type === "tool_call") store.setAffinity(`tool:${event.id}`, id)
+        if (event.type === "done") { status = event.finish === "length" ? "incomplete" : "completed"; tokens = event.usage }
+        if (event.type === "error") {
+          status = "failed"; errorCode = event.code
+          if (event.status === 429) {
+            const account = store.getAccount(id)
+            store.updateAccount(id, { quota: { ...(account.quota ?? {}), allowed: false, limitReached: true }, lastError: "upstream_rate_limited" })
+          }
+        }
+        yield event
+      }
+    } catch (err) {
+      status = "failed"; errorCode = "account_runtime_failed"
+      yield { type: "error", status: err.status >= 400 && err.status < 600 ? err.status : 502, code: errorCode, message: "account runtime request failed" }
+    } finally {
+      live.set(id, Math.max(0, (live.get(id) ?? 1) - 1))
+      store.recordUsage({ accountId: id, protocol: turn.protocol ?? "responses", model: turn.model, status, inputTokens: Math.max(0, Math.trunc(tokens?.input ?? 0)), outputTokens: Math.max(0, Math.trunc(tokens?.output ?? 0)), durationMs: Date.now() - started, errorCode })
+    }
+  }
+
+  async function handle(req, res, url, readJSON) {
+    const path = url.pathname.replace(/\/$/, ""), method = req.method
+    const root = "/admin/control"
+    if (method === "GET" && path === `${root}/overview`) return sendJSON(res, 200, store.overview())
+    if (method === "GET" && path === `${root}/models`) {
+      const catalog = getModels ? await getModels() : [{ id: config.model, name: config.model }]
+      const models = catalog.filter((model) => typeof model.id === "string").map((model) => ({ id: model.id, name: typeof model.name === "string" ? model.name : model.id, enabled: !Array.isArray(config.allowedModels) || config.allowedModels.includes(model.id), available: true }))
+      for (const id of config.allowedModels ?? []) if (!models.some((model) => model.id === id)) models.push({ id, name: id, enabled: true, available: false })
+      return sendJSON(res, 200, { defaultModel: config.model, selectionConfigured: Array.isArray(config.allowedModels), models })
+    }
+    if (method === "GET" && path === `${root}/accounts`) return sendJSON(res, 200, { accounts: store.listAccounts().map(accountView) })
+    if (method === "GET" && path === `${root}/proxies`) return sendJSON(res, 200, { proxies: store.listProxies() })
+    if (method === "GET" && path === `${root}/usage`) return sendJSON(res, 200, { usage: store.listUsage() })
+    if (method === "GET" && path === `${root}/audit`) return sendJSON(res, 200, { audit: store.listAudit() })
+    if (method === "GET" && path === `${root}/actions`) return sendJSON(res, 200, { actions: store.listActions() })
+    const acknowledgement = path.match(/^\/admin\/control\/actions\/([\w-]+)\/acknowledge$/)
+    if (method === "POST" && acknowledgement) {
+      const body = object(await readJSON(req))
+      if (body.confirm !== true) throw new RequestError("manual acknowledgement requires confirm=true")
+      const action = store.getAction(acknowledgement[1])
+      assertIdle(action.accountId)
+      const record = store.acknowledgeAction(action.requestId)
+      store.audit({ accountId: action.accountId, action: "operation.manually_acknowledged", status: "completed", details: { requestId: action.requestId } })
+      return sendJSON(res, 200, { action: record })
+    }
+    if (method === "GET" && path === `${root}/settings`) {
+      const values = settingsManager?.read() ?? { defaultModel: config.model, maxConcurrent: config.maxConcurrent, timeoutMs: config.timeoutMs, autoCompactionThreshold: config.thresholdTokens, retainMessages: config.retainMessages, maxRunningRuntimes: config.maxRunningRuntimes ?? 8, accountImportLimit: config.accountImportLimit ?? 500 }
+      return sendJSON(res, 200, { baseURL: `http://127.0.0.1:${config.port}/v1`, ...values, limits: { maxRunningRuntimes: values.maxRunningRuntimes, accountImport: values.accountImportLimit }, legacyAvailable: store.listAccounts().some((a) => a.authState === "legacy"), editable: Boolean(settingsManager), persistence: ".env", concurrencyScope: "gateway_all_accounts", apiKeyConfigured: Boolean(config.apiKey), apiKeyMasked: config.apiKey ? config.apiKey.length >= 12 ? `${config.apiKey.slice(0, 6)}...${config.apiKey.slice(-4)}` : "********" : null })
+    }
+    if (method === "GET" && path === `${root}/api-key`) {
+      if (!config.apiKey) throw failure(503, "api_key_unavailable", "API Key 未配置")
+      store.audit({ action: "api_key.reveal", status: "completed" })
+      res.setHeader?.("cache-control", "no-store")
+      return sendJSON(res, 200, { apiKey: config.apiKey })
+    }
+    if (method === "PATCH" && path === `${root}/settings`) {
+      if (!settingsManager) throw failure(503, "settings_unavailable", "settings persistence is not configured")
+      const saved = await settingsManager.update(object(await readJSON(req)))
+      store.audit({ action: "settings.update", status: "completed", details: { fields: saved.updated } })
+      return sendJSON(res, 200, saved)
+    }
+
+    if (method === "POST" && path === `${root}/accounts`) {
+      const body = object(await readJSON(req))
+      const account = store.createAccount({ name: body.name, proxyId: body.proxyId || null })
+      store.audit({ accountId: account.id, action: "account.create", status: "completed" })
+      return sendJSON(res, 201, { account: accountView(account) })
+    }
+    if (method === "POST" && path === `${root}/accounts/import`) {
+      const body = object(await readJSON(req))
+      if (body.proxyId) store.getProxy(body.proxyId)
+      const imported = [], errors = []
+      const known = new Set(store.listAccounts().map((a) => a.identityHash).filter(Boolean))
+      const rows = normalizeAccountImport(body.data)
+      if (rows.length > (config.accountImportLimit ?? 500)) throw new RequestError("account import exceeds the configured batch limit")
+      for (const row of rows) {
+        if (row.error) { errors.push({ index: row.index, message: row.error }); continue }
+        const hash = identityHash(row.auth.accountId)
+        if (known.has(hash)) { errors.push({ index: row.index, message: "account identity already exists" }); continue }
+        const account = store.createAccount({ name: row.name, email: row.email || null, plan: row.plan, proxyId: body.proxyId || null, authState: "imported", identityHash: hash })
+        try { store.setAccountAuth(account.id, row.auth) }
+        catch { store.deleteAccount(account.id); throw failure(500, "credential_storage_failed", "unable to store account credentials") }
+        known.add(hash); imported.push(accountView(account))
+        store.audit({ accountId: account.id, action: "account.import", status: "completed" })
+      }
+      return sendJSON(res, 200, { imported, errors })
+    }
+    if (method === "POST" && path === `${root}/proxies/import`) {
+      const body = object(await readJSON(req)), result = parseProxyImport(body.text)
+      const known = new Set(store.listProxies().map((p) => store.getProxy(p.id, { secret: true }).url.replace(/\/$/, "")))
+      const imported = []
+      for (const proxy of result.imported) {
+        if (known.has(proxy.url)) continue
+        imported.push(store.createProxy(proxy)); known.add(proxy.url)
+      }
+      store.audit({ action: "proxy.import", status: "completed", details: { count: imported.length, errors: result.errors.length } })
+      return sendJSON(res, 200, { imported, errors: result.errors })
+    }
+
+    const proxyMatch = path.match(/^\/admin\/control\/proxies\/([\w-]+)(?:\/(test))?$/)
+    if (proxyMatch) {
+      const id = proxyMatch[1]
+      store.getProxy(id)
+      if (method === "DELETE" && !proxyMatch[2]) { store.deleteProxy(id); store.audit({ action: "proxy.delete", status: "completed" }); return sendJSON(res, 200, { deleted: true }) }
+      if (method === "POST" && proxyMatch[2] === "test") {
+        const check = await quota.testProxy(store.getProxy(id, { secret: true }).url)
+        store.updateProxy(id, { lastCheck: { ...check, checkedAt: Date.now() } })
+        return sendJSON(res, 200, { check })
+      }
+    }
+
+    const match = path.match(/^\/admin\/control\/accounts\/([\w-]+)(?:\/(login|quota|credits|reset|start|stop|verify))?$/)
+    if (!match) return sendError(res, { status: 404, code: "not_found", message: "not found" })
+    const [, id, action] = match
+    const account = store.getAccount(id)
+    if (method === "PATCH" && !action) {
+      const body = object(await readJSON(req))
+      return exclusive(id, async () => {
+      const patch = {}
+      for (const key of ["name", "enabled", "proxyId"]) if (Object.hasOwn(body, key)) patch[key] = body[key]
+      if (Object.hasOwn(patch, "proxyId") && patch.proxyId !== account.proxyId) {
+        if (account.authState === "legacy") throw failure(409, "legacy_runtime", "the existing runtime proxy is configured by deployment; create a managed account to bind a proxy")
+        if (patch.proxyId) store.getProxy(patch.proxyId)
+        await runtimes.stop(id)
+      }
+      const updated = store.updateAccount(id, patch)
+      store.audit({ accountId: id, action: "account.update", status: "completed" })
+      return sendJSON(res, 200, { account: accountView(updated) })
+      })
+    }
+    if (method === "DELETE" && !action) {
+      return exclusive(id, async () => {
+      if (account.authState === "legacy") throw failure(409, "legacy_runtime", "disable the existing runtime account instead of deleting it")
+      await runtimes.stop(id, { cancelAuthorization: true })
+      await runtimes.remove?.(id)
+      store.deleteAccount(id)
+      store.audit({ accountId: id, action: "account.delete", status: "completed" })
+      return sendJSON(res, 200, { deleted: true })
+      }, { cancelAuthorization: true })
+    }
+    if (method === "GET" && !action) return sendJSON(res, 200, { account: accountView(account) })
+    if (action === "login") {
+      if (account.authState === "legacy") throw failure(409, "legacy_runtime", "create a new managed account for device authorization")
+      if (!["GET", "POST"].includes(method)) throw new RequestError("unsupported method")
+      if (method === "POST") { assertIdle(id); locks.add(id) }
+      try {
+      const auth = await runtimes.authController(id)
+      const output = { writeHead(status) { this.status = status }, end(body) { this.body = JSON.parse(body) } }
+      await auth.handle({ method }, output, new URL(method === "GET" ? "/admin/auth/status" : "/admin/auth/login", "http://localhost"), () => readJSON(req))
+      if (output.body.status === "completed") {
+        const credentials = await runtimes.readAuth(id)
+        const patch = { authState: "ready", lastError: null }
+        if (credentials?.accountId) patch.identityHash = identityHash(credentials.accountId)
+        store.updateAccount(id, patch)
+      }
+      return sendJSON(res, output.status, output.body)
+      } finally { if (method === "POST") locks.delete(id) }
+    }
+    if (method === "POST" && ["start", "stop"].includes(action)) {
+      return exclusive(id, async () => {
+      if (action === "start") await runtimes.start(id)
+      else await runtimes.stop(id)
+      store.audit({ accountId: id, action: `runtime.${action}`, status: "completed" })
+      return sendJSON(res, 200, { runtime: runtimes.status(id) })
+      })
+    }
+    if (method === "POST" && action === "verify") {
+      const body = object(await readJSON(req))
+      if (body.confirm !== true) throw new RequestError("model verification consumes account quota and requires confirm=true")
+      let model = body.model ?? config.model
+      if (typeof model !== "string") throw new RequestError("model must be a string")
+      model = model.trim().replace(/^openai\//, "")
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,199}$/.test(model)) throw new RequestError("invalid OpenAI model ID")
+      const prompt = body.prompt ?? "hi"
+      if (typeof prompt !== "string" || !prompt.trim() || prompt.length > 16000) throw new RequestError("prompt must contain 1-16000 characters")
+      const turn = selectAccount({ accountId: id, quotaProbe: true, protocol: "verification", model, instructions: "", tools: [], history: [{ role: "user", text: prompt }] })
+      const started = performance.now(), controller = new AbortController()
+      const cancel = () => controller.abort()
+      const timer = setTimeout(() => controller.abort(new DOMException("verification timed out", "TimeoutError")), config.timeoutMs ?? 300_000)
+      timer.unref()
+      req.once?.("aborted", cancel)
+      res.once?.("close", cancel)
+      let outputText = "", firstTokenMs = null, finishReason = null, tokens, error, httpStatus = 200
+      try {
+        for await (const event of runTurn(turn, { signal: controller.signal })) {
+          if (event.type === "text" && event.delta) {
+            if (firstTokenMs === null) firstTokenMs = Math.round(performance.now() - started)
+            outputText += event.delta
+            if (Buffer.byteLength(outputText) > 1024 * 1024) { error = { code: "verification_output_limit", message: "verification output exceeded 1 MiB" }; httpStatus = 502; break }
+          }
+          if (event.type === "done") { finishReason = event.finish; tokens = event.usage }
+          if (event.type === "error") { error = { code: event.code, message: event.message }; httpStatus = event.status >= 400 && event.status <= 599 ? event.status : 502; break }
+          if (event.type === "tool_call") { error = { code: "unexpected_tool_call", message: "model verification does not allow tools" }; httpStatus = 502; break }
+        }
+      } finally {
+        clearTimeout(timer)
+        controller.abort()
+        req.off?.("aborted", cancel)
+        res.off?.("close", cancel)
+      }
+      if (!error && !["stop", "length", "content_filter"].includes(finishReason)) {
+        error = { code: "upstream_stream_interrupted", message: "verification ended without a terminal generation event" }; httpStatus = 502
+      }
+      const verified = !error && finishReason === "stop"
+      if (verified) store.updateAccount(id, { quota: null, quotaCheckedAt: null, lastError: null })
+      const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null
+      const inputTokens = count(tokens?.input), outputTokens = count(tokens?.output)
+      if (res.destroyed) return
+      return sendJSON(res, httpStatus, { verified, status: error ? "failed" : verified ? "completed" : "incomplete", accountId: id, model, prompt, outputText, finishReason, durationMs: Math.round(performance.now() - started), firstTokenMs, usage: { inputTokens, outputTokens, totalTokens: inputTokens !== null && outputTokens !== null ? inputTokens + outputTokens : null, reasoningTokens: count(tokens?.reasoning), cacheReadTokens: count(tokens?.cache?.read), cacheWriteTokens: count(tokens?.cache?.write) }, ...(error ? { error } : {}) })
+    }
+    if (method === "POST" && action === "quota") {
+      if (locks.has(id)) throw failure(409, "account_busy", "account mutation is active")
+      const snapshot = await quota.query(await authOptions(account))
+      store.updateAccount(id, { quota: snapshot, quotaCheckedAt: new Date().toISOString(), ...(snapshot.plan ? { plan: snapshot.plan } : {}) })
+      return sendJSON(res, 200, { quota: snapshot })
+    }
+    if ((method === "PATCH" && action === "credits") || (method === "POST" && action === "reset")) {
+      const body = object(await readJSON(req))
+      if (body.confirm !== true || typeof body.requestId !== "string" || !/^[a-zA-Z0-9_-]{16,100}$/.test(body.requestId)) throw new RequestError("operation requires confirm=true and a unique requestId")
+      if (action === "credits" && typeof body.enabled !== "boolean") throw new RequestError("enabled must be a boolean")
+      const actionName = action === "credits" ? `credits:${body.enabled}` : "reset"
+      const uncertain = store.uncertainAction(id)
+      if (uncertain && uncertain.requestId !== body.requestId) throw failure(409, "operation_unconfirmed", "an earlier account operation has an uncertain result; verify it externally and acknowledge its record before starting another")
+      const existing = store.beginAction({ requestId: body.requestId, accountId: id, action: actionName })
+      if (!existing.created) return sendJSON(res, 200, { ...existing.record.result, action: existing.record, status: existing.record.status })
+      try { assertIdle(id) }
+      catch (err) { store.finishAction(body.requestId, { status: "failed", result: { code: "account_busy" } }); throw err }
+      locks.add(id)
+      try {
+        const options = { ...await authOptions(account), enabled: body.enabled, requestId: body.requestId }
+        const result = action === "credits" ? await quota.setCredits(options) : await quota.reset(options)
+        const record = store.finishAction(body.requestId, { status: result.status, result })
+        store.audit({ accountId: id, action: actionName, status: result.status, details: { requestId: body.requestId } })
+        // Do not show pre-mutation quota as if it were a fresh official result.
+        store.updateAccount(id, { quota: null, quotaCheckedAt: null })
+        return sendJSON(res, 200, { ...result, action: record })
+      } catch (err) {
+        store.finishAction(body.requestId, { status: "failed", result: { code: /^[a-z_]+$/.test(err.code ?? "") ? err.code : "operation_failed" } })
+        store.audit({ accountId: id, action: actionName, status: "failed" })
+        throw err
+      } finally { locks.delete(id) }
+    }
+    return sendError(res, { status: 405, code: "method_not_allowed", message: "unsupported method" })
+  }
+
+  return { handle, selectAccount, runTurn, busy: (id) => locks.has(id) || (live.get(id) ?? 0) > 0, active: (id) => live.get(id) ?? 0 }
+}

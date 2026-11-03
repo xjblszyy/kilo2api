@@ -1,0 +1,101 @@
+// kilo2api bridge plugin.
+// This dedicated runtime requires control API context before each LLM call.
+// Never fall back to the coding-agent prompt when context cannot be retrieved.
+
+const base = process.env.KILO2API_CONTROL_URL
+const token = process.env.KILO2API_INTERNAL_TOKEN
+
+async function lookup(sessionID) {
+  if (!sessionID) return
+  if (!base || !token) throw new Error("bridge context unavailable")
+  const res = await fetch(`${base}/internal/ctx/${sessionID}`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(5000),
+  }).catch(() => { throw new Error("bridge context unavailable") })
+  if (!res.ok) throw new Error("bridge context unavailable")
+  return res.json()
+}
+
+// Build Kilo MessageV2 objects from the neutral history the control API sends:
+//   { role: "user", text }
+//   { role: "assistant", text?, calls?: [{ id, name, input, output }] }
+// The real user message Kilo created is used as a template so required fields stay valid.
+function build(history, template) {
+  const sessionID = template.info.sessionID
+  const now = Date.now()
+  return history.map((item, i) => {
+    const messageID = `${template.info.id}_h${String(i).padStart(4, "0")}`
+    const part = (n, extra) => ({ id: `${messageID}_p${n}`, sessionID, messageID, ...extra })
+    if (item.role === "user") {
+      return {
+        info: { ...template.info, id: messageID },
+        parts: [part(0, { type: "text", text: item.text || " " })],
+      }
+    }
+    const parts = []
+    if (item.text) parts.push(part(0, { type: "text", text: item.text }))
+    for (const [n, call] of (item.calls ?? []).entries()) {
+      parts.push(
+        part(n + 1, {
+          type: "tool",
+          callID: call.id,
+          tool: call.name,
+          state: {
+            status: "completed",
+            input: call.input ?? {},
+            output: call.output ?? "",
+            title: call.name,
+            metadata: {},
+            time: { start: now, end: now },
+          },
+        }),
+      )
+    }
+    return {
+      info: {
+        id: messageID,
+        sessionID,
+        role: "assistant",
+        parentID: template.info.id,
+        // A provider/model that never matches the live model, so Kilo drops stale provider metadata.
+        providerID: "kilo2api",
+        modelID: "history",
+        mode: "build",
+        agent: "build",
+        path: { cwd: "/workspace", root: "/workspace" },
+        cost: 0,
+        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+        time: { created: now, completed: now },
+        finish: call_finish(item),
+      },
+      parts,
+    }
+  })
+}
+
+function call_finish(item) {
+  return item.calls?.length ? "tool-calls" : "stop"
+}
+
+export const Kilo2ApiBridge = async () => ({
+  "experimental.chat.system.transform": async (input, output) => {
+    const ctx = await lookup(input.sessionID)
+    if (!ctx) return
+    output.system.splice(0, output.system.length, ctx.instructions || "You are a helpful assistant.")
+  },
+  "experimental.chat.messages.transform": async (_input, output) => {
+    const template = output.messages.find((m) => m.info.role === "user")
+    if (!template) return
+    const ctx = await lookup(template.info.sessionID)
+    if (!ctx) return
+    output.messages.splice(0, output.messages.length, ...build(ctx.history, template))
+  },
+  "chat.params": async (input, output) => {
+    const ctx = await lookup(input.sessionID)
+    if (!ctx) return
+    output.options.parallelToolCalls = false
+    if (ctx.generation?.reasoningEffort !== undefined) output.options.reasoningEffort = ctx.generation.reasoningEffort
+    if (ctx.generation?.maxOutputTokens !== undefined) output.maxOutputTokens = ctx.generation.maxOutputTokens
+    if (ctx.conversationID) output.options.promptCacheKey = ctx.conversationID
+  },
+})

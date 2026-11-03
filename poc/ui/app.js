@@ -1,0 +1,1069 @@
+const app = document.querySelector("#app");
+const dialog = document.querySelector("#dialog");
+const toastBox = document.querySelector("#toast");
+const storageKey = "relay.adminKey";
+const views = {
+  overview: "总览",
+  accounts: "账号",
+  models: "模型列表",
+  proxies: "代理",
+  usage: "调用记录",
+  settings: "设置",
+};
+const paths = {
+  overview: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  accounts:
+    "M20 21v-2a6 6 0 0 0-6-6H8a6 6 0 0 0-6 6v2 M16 5a4 4 0 1 1-8 0 4 4 0 0 1 8 0 M20 8h3 M21.5 6.5v3",
+  proxies: "M8 8h8v8H8z M12 2v6 M12 16v6 M2 12h6 M16 12h6",
+  models: "M12 3l9 5-9 5-9-5 9-5 M3 12l9 5 9-5 M3 16l9 5 9-5",
+  usage: "M5 3h14v18H5z M9 8h6 M9 12h6 M9 16h4",
+  settings:
+    "M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M12 2v3 M12 19v3 M2 12h3 M19 12h3 M5 5l2 2 M17 17l2 2 M5 19l2-2 M17 7l2-2",
+  relay: "M4 17 11 4h9l-7 13H4 M4 21h9l7-13",
+  plus: "M12 5v14 M5 12h14",
+  refresh:
+    "M20 7v5h-5 M4 17v-5h5 M6 7a7 7 0 0 1 12-2l2 3 M18 17a7 7 0 0 1-12 2l-2-3",
+  search: "M20 20l-5-5 M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0",
+  upload: "M12 16V3 M7 8l5-5 5 5 M4 15v6h16v-6",
+  close: "M6 6l12 12 M6 18 18 6",
+  menu: "M4 6h16 M4 12h16 M4 18h16",
+  arrow: "M5 12h14 M14 7l5 5-5 5",
+  lock: "M6 10h12v11H6z M8 10V6a4 4 0 0 1 8 0v4",
+};
+const icon = (name) =>
+  `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${paths[name] || paths.overview}"/></svg>`;
+const esc = (value) =>
+  String(value ?? "").replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ],
+  );
+const text = (value) =>
+  value == null || value === ""
+    ? "未知"
+    : typeof value === "object"
+      ? JSON.stringify(value)
+      : String(value);
+const num = (value) =>
+  typeof value === "number" && Number.isFinite(value)
+    ? value.toLocaleString("zh-CN")
+    : "—";
+const date = (value) => {
+  if (value == null || value === "") return "未知";
+  const d = new Date(typeof value === "number" && value < 1e11 ? value * 1000 : value);
+  return Number.isNaN(d.getTime())
+    ? "未知"
+    : d.toLocaleString("zh-CN", { hour12: false });
+};
+const badge = (value, kind = "") =>
+  `<span class="badge ${kind}">${esc(text(value))}</span>`;
+const button = (label, action, id = "", kind = "", glyph = "") =>
+  `<button type="button" class="${kind}" data-action="${action}" data-id="${esc(id)}">${glyph ? icon(glyph) : ""}${esc(label)}</button>`;
+let key = "";
+try {
+  key = sessionStorage.getItem(storageKey) || "";
+} catch {
+  /* Login explains unavailable session storage. */
+}
+const state = {
+  view: "overview",
+  data: {},
+  search: "",
+  loading: false,
+  error: "",
+  updated: null,
+};
+let epoch = 0,
+  controller,
+  toastTimer,
+  modalCleanup,
+  returnFocus;
+
+function toast(message) {
+  clearTimeout(toastTimer);
+  toastBox.textContent = message;
+  toastBox.hidden = false;
+  toastTimer = setTimeout(() => {
+    toastBox.hidden = true;
+  }, 5500);
+}
+function closeModal() {
+  if (dialog.open) dialog.close();
+  cleanupModal();
+}
+function cleanupModal() {
+  modalCleanup?.();
+  modalCleanup = null;
+  dialog.replaceChildren();
+  if (returnFocus?.isConnected) returnFocus.focus();
+}
+dialog.addEventListener("close", () => {
+  if (!dialog.open) cleanupModal();
+});
+function modal(title, content, footer = "") {
+  closeModal();
+  returnFocus = document.activeElement;
+  dialog.innerHTML = `<div class="modal-head"><h2 id="dialog-title">${esc(title)}</h2>${button("关闭", "close", "", "ghost small", "close")}</div><div class="modal-body">${content}</div>${footer ? `<div class="modal-foot">${footer}</div>` : ""}`;
+  dialog.showModal();
+}
+function logout(message = "") {
+  epoch++;
+  controller?.abort();
+  closeModal();
+  key = "";
+  try {
+    sessionStorage.removeItem(storageKey);
+  } catch {
+    /* Memory is still cleared. */
+  }
+  state.data = {};
+  state.search = "";
+  state.updated = null;
+  state.error = "";
+  state.loading = false;
+  clearTimeout(toastTimer);
+  toastBox.hidden = true;
+  login(message);
+}
+async function api(path, { method = "GET", body, signal, auth = key } = {}) {
+  const authenticated = Boolean(key) && auth === key;
+  const res = await fetch(`/admin/control/${path}`, {
+    method,
+    signal,
+    credentials: "omit",
+    cache: "no-store",
+    redirect: "error",
+    headers: {
+      Authorization: `Bearer ${auth}`,
+      ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+    },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+  const raw = await res.text();
+  if (authenticated && auth !== key)
+    throw new DOMException("会话已结束", "AbortError");
+  let data;
+  try {
+    data = raw ? JSON.parse(raw) : {};
+  } catch {
+    throw new Error(`管理 API 返回了非 JSON 响应（HTTP ${res.status}）`);
+  }
+  if (!res.ok) {
+    if (res.status === 401 && auth === key && key)
+      logout("会话已失效，请重新输入 Admin Key。");
+    const error = new Error(
+      typeof data.error?.message === "string"
+        ? data.error.message
+        : typeof data.message === "string"
+          ? data.message
+          : `请求失败（HTTP ${res.status}）`,
+    );
+    error.details = data;
+    throw error;
+  }
+  return data;
+}
+function login(message = "") {
+  app.innerHTML = `<div class="login"><aside class="login-aside"><div class="brand"><div class="brand-mark">${icon("relay")}</div><div><div class="brand-name">RELAY</div><div class="brand-sub">Kilo control</div></div></div><div class="login-copy"><div class="login-number">ONE WORKSPACE. EVERY ACCOUNT.</div><h1>连接有序。<br>调用自如。</h1><p>在一处管理 ChatGPT 账号、代理与运行状态。让每一次调用，都有迹可循。</p></div><div class="login-number">PRIVATE CONTROL PLANE / 管理控制台</div></aside><main id="main" class="login-main"><div class="login-form"><div class="eyebrow">WORKSPACE ACCESS</div><h2>登录控制台</h2><p>使用独立的管理密钥连接你的 Kilo 网关。</p><form id="login-form" class="form"><label>Admin Key<input name="key" type="password" required autocomplete="off" spellcheck="false" placeholder="输入管理密钥"></label><p class="inline-error" id="login-error" role="alert">${esc(message)}</p><button class="primary" type="submit">连接工作空间 ${icon("arrow")}</button></form><div class="login-foot">${icon("lock")} 密钥仅保存在当前标签页的 sessionStorage 中。<br>不会写入 URL 或本地长期存储。</div></div></main></div>`;
+  const keyHint = document.createElement("p");
+  keyHint.className = "hint";
+  keyHint.textContent = "管理密钥保存在服务器 control-data/admin-key 文件中。";
+  app.querySelector(".login-form").append(keyHint);
+  document
+    .querySelector("#login-form")
+    .addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const submit = form.querySelector("button");
+      const candidate = form.elements.key.value.trim();
+      if (!candidate) return;
+      submit.disabled = true;
+      document.querySelector("#login-error").textContent = "";
+      try {
+        const overview = await api("overview", { auth: candidate });
+        sessionStorage.setItem(storageKey, candidate);
+        key = candidate;
+        form.reset();
+        state.view = "overview";
+        state.data = { overview };
+        shell();
+        await load();
+      } catch (error) {
+        const target = document.querySelector("#login-error");
+        if (target)
+          target.textContent =
+            error.name === "SecurityError"
+              ? "浏览器禁止会话存储，无法安全保存登录状态。"
+              : error.message;
+      } finally {
+        submit.disabled = false;
+      }
+    });
+}
+function shell() {
+  app.innerHTML = `<div class="shell"><aside class="sidebar" id="sidebar" aria-label="工作空间导航"><div class="brand"><div class="brand-mark">${icon("relay")}</div><div><div class="brand-name">RELAY</div><div class="brand-sub">Kilo control</div></div></div><div class="workspace">WORKSPACE / 控制中心</div><nav>${Object.entries(
+    views,
+  )
+    .map(
+      ([id, name], i) =>
+        `<button data-view="${id}" ${state.view === id ? 'class="active" aria-current="page"' : ""}>${icon(id)}${name}<span class="nav-index">0${i + 1}</span></button>`,
+    )
+    .join(
+      "",
+    )}</nav><div class="side-foot"><span class="dot green"></span>管理会话已连接<br><span class="muted">RELAY / Private infrastructure</span></div></aside><div class="workarea"><header class="topbar"><div class="crumb"><button class="ghost menu-toggle" data-action="menu" aria-label="切换导航" aria-controls="sidebar" aria-expanded="false">${icon("menu")}</button><span>工作空间</span><span>/</span><b id="crumb-title">${views[state.view]}</b></div><div class="top-actions"><span class="secure">${icon("lock")} 私有管理会话</span><div class="avatar" aria-hidden="true">AD</div>${button("退出登录", "logout", "", "ghost small")}</div></header><main class="main" id="main" tabindex="-1"></main></div></div>`;
+  render();
+  setSidebar(false);
+}
+function setSidebar(open) {
+  const sidebar = document.querySelector("#sidebar");
+  if (!sidebar) return;
+  sidebar.classList.toggle("open", open);
+  sidebar.inert = matchMedia("(max-width: 760px)").matches && !open;
+  document
+    .querySelector(".menu-toggle")
+    ?.setAttribute("aria-expanded", String(open));
+}
+matchMedia("(max-width: 760px)").addEventListener("change", () =>
+  setSidebar(false),
+);
+async function load() {
+  controller?.abort();
+  controller = new AbortController();
+  const signal = controller.signal;
+  const version = ++epoch;
+  state.loading = true;
+  state.error = "";
+  render();
+  const required = {
+    overview: ["overview", "accounts", "usage", "proxies"],
+    accounts: ["accounts", "proxies"],
+    models: ["models"],
+    proxies: ["proxies"],
+    usage: ["usage", "audit", "actions"],
+    settings: ["settings"],
+  }[state.view];
+  const results = await Promise.allSettled(
+    required.map((path) => api(path, { signal })),
+  );
+  if (version !== epoch || !key) return;
+  state.data = {};
+  const errors = [];
+  results.forEach((result, i) => {
+    if (result.status === "fulfilled") state.data[required[i]] = result.value;
+    else if (result.reason.name !== "AbortError")
+      errors.push(`${required[i]}：${result.reason.message}`);
+  });
+  state.loading = false;
+  state.error = errors.join("；");
+  state.updated = new Date().toISOString();
+  if (state.view === "models") state.modelSelection = new Set((state.data.models?.models ?? []).filter((model) => model.enabled !== false).map((model) => model.id));
+  render();
+}
+const accounts = () => state.data.accounts?.accounts;
+const proxies = () => state.data.proxies?.proxies;
+function empty(title, detail, action = "") {
+  return `<div class="empty">${icon("relay")}<h3>${esc(title)}</h3><p>${esc(detail)}</p>${action ? `<div class="actions">${action}</div>` : ""}</div>`;
+}
+function table(heads, rows) {
+  return `<div class="table-wrap"><table><thead><tr>${heads.map((h) => `<th scope="col">${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+function section(title, content, actions = "", count) {
+  return `<section class="section"><div class="section-head"><h2>${esc(title)}${count != null ? `<span class="count numeric">${esc(count)}</span>` : ""}</h2>${actions}</div>${content}</section>`;
+}
+function until(value) {
+  if (value == null || value === "") return "未知";
+  const timestamp = new Date(typeof value === "number" && value < 1e11 ? value * 1000 : value).getTime();
+  if (!Number.isFinite(timestamp)) return "未知";
+  const seconds = Math.ceil((timestamp - Date.now()) / 1000);
+  if (seconds <= 0) return "已到期，请重新查询";
+  const days = Math.floor(seconds / 86400), hours = Math.floor(seconds / 3600) % 24, minutes = Math.floor(seconds / 60) % 60;
+  return days ? `${days}天 ${hours}小时` : hours ? `${hours}小时 ${minutes}分` : minutes ? `${minutes}分 ${seconds % 60}秒` : `${seconds}秒`;
+}
+function quotaBalance(q) {
+  const count = Number.isSafeInteger(q?.resetCredits?.availableCount) ? `${q.resetCredits.availableCount} 次` : "未知";
+  const balance = q?.credits?.unlimited === true ? "不限额" : typeof q?.credits?.balance === "number" ? num(q.credits.balance) : "未知";
+  return `<div class="quota-balance"><strong>剩余重置：${esc(count)}</strong><span>剩余积分：${esc(balance)}</span></div><div class="quota-meta" title="${esc(date(q?.resetCredits?.expiresAt))}">重置权益到期：${esc(until(q?.resetCredits?.expiresAt))}</div>`;
+}
+function quotaBars(q) {
+  return `<div class="quota">${["primary", "secondary"]
+    .map((name, i) => {
+      const window = q?.[name];
+      const value = window?.usedPercent;
+      const known = typeof value === "number" && Number.isFinite(value);
+      const width = known ? Math.min(100, Math.max(0, value)) : 0;
+      return `<div class="quota-line" title="${esc(`${i ? "次要" : "主要"}窗口；重置：${date(window?.resetAt)}；窗口秒数：${text(window?.windowSeconds)}`)}"><span>${i ? "次要" : "主要"}</span><div class="track" ${known ? `role="progressbar" aria-label="${i ? "次要" : "主要"}窗口已用额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${width}" aria-valuetext="${esc(value)}% 已用"` : 'aria-label="额度未知"'}><div class="${known ? `fill${width >= 85 ? " high" : ""}` : "unknown"}" ${known ? `style="width:${width}%"` : ""}></div></div><span class="numeric">${known ? `${Math.round(value)}%` : "未知"}</span></div>`;
+    })
+    .join("")}</div><div class="quota-meta" title="${esc(date(q?.primary?.resetAt))}">主窗口重置剩余：${esc(until(q?.primary?.resetAt))}</div><div class="quota-meta" title="${esc(date(q?.secondary?.resetAt))}">次窗口重置剩余：${esc(until(q?.secondary?.resetAt))}</div>`;
+}
+function runtime(account) {
+  const value = account.runtime?.state;
+  const labels = {
+    running: "运行中",
+    stopped: "已停止",
+    starting: "启动中",
+    stopping: "停止中",
+    error: "运行异常",
+    ready: "就绪",
+    pending: "待授权",
+    idle: "空闲",
+  };
+  return `${badge(labels[value] || value, ["running", "ready"].includes(value) ? "good" : value === "error" ? "bad" : "")}<div class="quota-meta">${esc(text(account.authState))} · 活跃 ${num(account.runtime?.active)}</div>`;
+}
+function accountRows(list) {
+  return list
+    .map(
+      (a) =>
+        `<tr><td><div class="identity"><div class="account-icon">${icon("accounts")}</div><div><button class="link-button" data-action="detail" data-id="${esc(a.id)}"><strong>${esc(a.name || a.id)}</strong></button><small>${esc(a.email || "邮箱未提供")}</small></div></div></td><td>${badge(a.plan || a.quota?.plan)}<div class="quota-meta">${a.enabled === true ? "已启用" : a.enabled === false ? "已禁用" : "启用状态未知"}</div></td><td>${runtime(a)}</td><td>${quotaBars(a.quota)}<div class="quota-meta">更新 ${esc(date(a.quotaCheckedAt || a.quota?.checkedAt))}</div></td><td>${quotaBalance(a.quota)}</td><td>${esc(a.proxyId ? proxies()?.find((p) => p.id === a.proxyId)?.name || a.proxyId : "直连")}</td><td><div class="actions">${button("查询额度", "quota-inline", a.id, "small")}${button("管理", "detail", a.id, "small")}</div></td></tr>`,
+    )
+    .join("");
+}
+function accountSection(list, compact = false) {
+  if (!Array.isArray(list))
+    return section(
+      "账号运行状态",
+      empty("账号数据不可用", "请检查接口连接后重试。"),
+    );
+  const filtered = compact
+    ? list.slice(0, 6)
+    : list.filter((a) =>
+        `${a.name || ""} ${a.email || ""} ${a.id}`
+          .toLowerCase()
+          .includes(state.search.toLowerCase()),
+      );
+  return section(
+    compact ? "账号运行状态" : "全部账号",
+    filtered.length
+      ? table(
+          ["账号", "订阅 / 调度", "运行状态", "额度已用 / 重置时间", "重置权益 / 积分", "代理", "操作"],
+          accountRows(filtered),
+        )
+      : empty(
+          list.length ? "没有匹配的账号" : "连接你的第一个账号",
+          list.length
+            ? "尝试其他名称、邮箱或账号 ID。"
+            : "通过设备授权连接，或导入已有的授权 JSON。",
+          list.length
+            ? ""
+            : button("添加账号", "create", "", "primary small", "plus"),
+        ),
+    compact
+      ? button("查看全部", "all-accounts", "", "ghost small", "arrow")
+      : `<label class="search"><span class="sr-only" hidden>搜索账号名称、邮箱或 ID</span>${icon("search")}<input id="search" aria-label="搜索账号名称、邮箱或 ID" placeholder="搜索名称、邮箱或 ID" value="${esc(state.search)}"></label>`,
+    list.length,
+  );
+}
+function usageSection(list, compact = false) {
+  if (!Array.isArray(list))
+    return section(
+      "调用记录",
+      empty("调用数据不可用", "接口尚未返回有效的 usage 数组。"),
+    );
+  const rows = (compact ? list.slice(0, 5) : list)
+    .map(
+      (u) =>
+        `<tr><td class="mono">${esc(u.model || "未知")}</td><td>${esc(u.accountName || "未知账号")}${u.accountDeleted ? '<div class="quota-meta">已删除</div>' : ""}</td><td>${badge(u.protocol)}</td><td>${badge(u.status, ["success", "completed", 200, "200"].includes(u.status) ? "good" : u.errorCode ? "bad" : "")}${u.errorCode ? `<div class="quota-meta">${esc(u.errorCode)}</div>` : ""}</td><td class="numeric">${num(u.inputTokens)} / ${num(u.outputTokens)}</td><td class="numeric">${num(u.durationMs)} ms</td><td>${esc(date(u.createdAt))}</td></tr>`,
+    )
+    .join("");
+  return section(
+    compact ? "最近调用" : "调用明细",
+    rows
+      ? table(
+          ["模型", "账号", "协议", "状态", "输入 / 输出 Token", "耗时", "时间"],
+          rows,
+        )
+      : empty("暂无调用记录", "网关产生真实调用后，记录会显示在这里。"),
+    "",
+    list.length,
+  );
+}
+function overview() {
+  const o = state.data.overview?.overview || state.data.overview;
+  const metrics = [
+    [
+      "管理账号",
+      o?.accountCount,
+      `已启用 ${num(o?.enabledAccountCount)} 个账号`,
+    ],
+    ["代理节点", o?.proxyCount, "独立管理 · 按账号绑定"],
+    ["累计请求", o?.requestCount, "来自真实网关调用"],
+    [
+      "Token 总用量",
+      typeof o?.inputTokens === "number" && typeof o?.outputTokens === "number"
+        ? o.inputTokens + o.outputTokens
+        : undefined,
+      `输入 ${num(o?.inputTokens)} / 输出 ${num(o?.outputTokens)}`,
+    ],
+  ];
+  return `<div class="stats">${metrics.map(([label, value, sub]) => `<div class="stat"><div class="stat-label">${label}</div><div class="stat-value">${num(value)}</div><div class="stat-sub">${sub}</div></div>`).join("")}</div>${accountSection(accounts(), true)}${usageSection(state.data.usage?.usage, true)}`;
+}
+function proxyView() {
+  const list = proxies();
+  return `<div class="note">账号独立绑定出口代理。支持 HTTP、HTTPS、SOCKS5 与 SOCKS5H；代理凭据不会在列表中展开。</div>${section("出口代理", !Array.isArray(list) ? empty("代理数据不可用", "请检查接口连接。") : !list.length ? empty("暂无代理节点", "批量导入代理，再前往账号管理中绑定。", button("导入代理", "proxy-import", "", "primary small", "upload")) : table(["节点", "代理地址（已脱敏）", "凭据", "最近检测", "操作"], list.map((p) => `<tr><td><strong>${esc(p.name || p.id)}</strong></td><td class="mono">${esc(p.url)}</td><td>${badge(p.hasCredentials === true ? "已配置" : p.hasCredentials === false ? "无凭据" : "未知")}</td><td>${checkView(p.lastCheck)}</td><td><div class="actions">${button("检测", "proxy-test", p.id, "small")}${button("删除", "proxy-delete", p.id, "small danger")}</div></td></tr>`).join("")), "", list?.length)}`;
+}
+function checkView(check) {
+  return check
+    ? `${badge(check.ok === true ? "连接正常" : check.ok === false ? "连接失败" : "未知", check.ok === true ? "good" : check.ok === false ? "bad" : "")}<div class="quota-meta">${num(check.latencyMs)} ms${check.error ? ` · ${esc(text(check.error))}` : ""}</div>`
+    : badge("未检测");
+}
+function kv(label, value) {
+  return `<div class="kv"><dt>${esc(label)}</dt><dd>${esc(text(value))}</dd></div>`;
+}
+function settingsView() {
+  const s = state.data.settings;
+  if (!s)
+    return section("网关配置", empty("设置不可用", "管理 API 尚未返回配置。"));
+  const settings = s.settings || s;
+  const numberField = (name, label, min, max) => `<label>${esc(label)}<input type="number" name="${name}" value="${esc(settings[name] ?? "")}" min="${min}" max="${max}" step="1" required></label>`;
+  const editor = settings.editable ? `<form id="settings-form" class="description form"><div class="note">默认读取环境配置。保存后仅回写 .env 中对应的运行参数，并立即用于新请求；已有请求不中断。密钥和账号凭据不在此处修改。</div><label>默认模型<input name="defaultModel" value="${esc(settings.defaultModel || "")}" maxlength="200" required autocomplete="off"></label><div class="settings-grid">${numberField("maxConcurrent", "全局最大并发请求数", 1, 256)}${numberField("timeoutMs", "请求超时（毫秒）", 1000, 1800000)}${numberField("autoCompactionThreshold", "网关自动摘要阈值（0 关闭）", 0, 2000000)}${numberField("retainMessages", "压缩后保留消息数", 1, 1000)}${numberField("maxRunningRuntimes", "最多运行账号容器数", 1, 64)}${numberField("accountImportLimit", "单次账号导入上限", 1, 500)}</div><div class="note"><strong>并发范围：所有账号共享</strong><p>对外对话、压缩摘要和管理页模型验证共同受限，不是每个账号各有一份；额度查询不计入模型并发。</p><strong>这是网关摘要策略，不是 Kilo 原生压缩参数</strong><p>0 表示关闭网关自动摘要，显式 compact 接口仍可使用。阈值采用序列化 UTF-8 字节加固定开销的保守估算，不是精确 tokenizer。</p><p>当前桥接按请求建立隔离会话，外部完整历史由插件注入，Kilo 原生自动压缩与 prune 均关闭，避免双重摘要或额外续写。长历史未主动压缩时仍可能达到上游上下文上限。</p></div><p class="hint">降低并发或容器上限不会终止已运行任务。默认模型必须属于“模型列表”中已启用的模型。</p><p id="settings-error" class="inline-error" role="alert"></p><button type="submit" class="primary">保存并应用</button>${state.settingsSavedAt ? `<p class="hint" role="status">已回写 .env · ${esc(date(state.settingsSavedAt))}</p>` : ""}</form>` : '<div class="description hint">当前服务端尚未提供设置写入能力。</div>';
+  const keyDisplay = `<div class="kv"><dt>业务 API Key</dt><dd><code id="business-api-key" class="api-key-value">${esc(settings.apiKeyMasked || "未配置")}</code><div class="actions">${button("显示", "reveal-api-key", "", "small")}${button("复制", "copy-api-key", "", "small")}</div></dd></div>`;
+  return `<div class="split"><div>${section("客户端接入", `<div class="description"><p>在支持 OpenAI 协议的客户端中填入下方 Base URL，选择默认模型，并使用业务 API Key。</p><dl>${kv("Base URL", settings.baseURL)}${kv("默认模型", settings.defaultModel)}${keyDisplay}${kv("API Key 来源", "poc/.env → KILO2API_API_KEY")}</dl><p class="hint">默认掩码回显，显示或复制需管理权限并记录审计；完整密钥不写入浏览器存储。此页面不更改监听端口或密钥。</p></div>`)}${section("请求示例", `<div class="description"><pre class="mono">${esc(`POST ${settings.baseURL || "<Base URL>"}/chat/completions\nAuthorization: Bearer <KILO2API_API_KEY>\nContent-Type: application/json\n\n${JSON.stringify({ model: settings.defaultModel || "<defaultModel>", messages: [{ role: "user", content: "你好" }] }, null, 2)}`)}</pre></div>`)}</div><div>${section("运行配置", editor)}</div></div>`;
+}
+function modelsView() {
+  const catalog = state.data.models;
+  if (!catalog?.models) return section("全局模型列表", empty("模型目录不可用", "请刷新后重试。"));
+  const selected = state.modelSelection ?? new Set();
+  const rows = catalog.models.map((model) => `<tr><td><input type="checkbox" data-action="toggle-model" data-id="${esc(model.id)}" aria-label="启用 ${esc(model.name || model.id)}" ${selected.has(model.id) ? "checked" : ""}></td><td><strong>${esc(model.name || model.id)}</strong>${model.id === catalog.defaultModel ? ` ${badge("默认", "good")}` : ""}</td><td class="mono">${esc(model.id)}</td><td>${badge(model.available === false ? "目录外配置" : "目录可用", model.available === false ? "" : "good")}</td></tr>`).join("");
+  return `<div class="note"><strong>全局模型白名单 · 对所有账号生效</strong><p>保存后，仅勾选的模型能用于 Chat、Responses、压缩及模型验证；清空后将阻止全部模型调用。禁用当前默认模型时，会自动选择第一个已启用模型作为默认值。</p><p>${catalog.selectionConfigured ? "当前已启用白名单，未勾选模型会由后端拒绝。" : "当前尚未设置白名单，默认放行目录模型；保存后开始严格限制。"}</p></div>${section("模型目录", rows ? table(["启用", "模型名称", "模型 ID", "目录状态"], rows) : empty("当前目录为空", "请检查 Kilo provider 连接状态。"), `<div class="actions"><span id="model-selection-count" class="hint">已选 ${selected.size} / ${catalog.models.length}</span>${button("全选", "select-all-models", "", "small")}${button("清空", "clear-models", "", "small")}${button("保存启用模型", "save-models", "", "primary small")}</div>`)}<p class="hint">模型目录不等于账号权限；具体模型是否可用仍以真实验证结果为准。勾选不会发起模型请求或消耗额度。</p>`;
+}
+async function saveSettings(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const body = { defaultModel: form.elements.defaultModel.value };
+  for (const name of ["maxConcurrent", "timeoutMs", "autoCompactionThreshold", "retainMessages", "maxRunningRuntimes", "accountImportLimit"]) body[name] = form.elements[name].valueAsNumber;
+  const controls = [...form.querySelectorAll("input,button")], button = form.querySelector("[type=submit]");
+  controls.forEach((control) => { control.disabled = true; });
+  button.textContent = "正在保存…";
+  form.querySelector("#settings-error").textContent = "";
+  try {
+    await api("settings", { method: "PATCH", body });
+    state.settingsSavedAt = Date.now();
+    await load();
+    toast("设置已回写 .env，并已生效");
+  } catch (error) {
+    if (form.isConnected) form.querySelector("#settings-error").textContent = error.message;
+  } finally {
+    controls.forEach((control) => { control.disabled = false; });
+    button.textContent = "保存并应用";
+  }
+}
+function auditView() {
+  const audit = state.data.audit?.audit;
+  const actions = state.data.actions?.actions ?? [];
+  const operations = section("积分与重置操作", actions.length ? table(["操作", "状态", "请求标识", "时间", "核实"], actions.map((item) => `<tr><td>${esc(item.action)}</td><td>${badge(item.status, item.status === "unknown" ? "bad" : "")}</td><td class="mono">${esc(item.requestId)}</td><td>${esc(date(item.createdAt))}</td><td>${["pending", "unknown"].includes(item.status) ? button("已人工核实", "acknowledge", item.requestId, "small") : "—"}</td></tr>`).join("")) : empty("暂无付费操作", "未执行积分开关或重置卡消耗。"));
+  return operations + section(
+    "管理审计",
+    audit == null
+      ? empty("审计数据不可用", "请检查 audit 接口。")
+      : Array.isArray(audit) && !audit.length
+        ? empty("暂无审计记录", "管理操作记录由服务端提供。")
+        : `<div class="description"><pre>${esc(JSON.stringify(audit, null, 2))}</pre></div>`,
+  );
+}
+function render() {
+  const main = document.querySelector("#main");
+  if (!main || !key) return;
+  const descriptions = {
+    overview: "工作空间的运行脉络，一目了然。",
+    accounts: "管理账号授权、运行状态与真实额度。",
+    models: "统一管理所有账号可使用的模型，勾选并保存后由后端强制执行。",
+    proxies: "为每一个账号，配置合适的网络出口。",
+    usage: "追踪模型调用、Token 用量与管理操作。",
+    settings: "连接你的客户端，了解网关运行配置。",
+  };
+  const extra =
+    state.view === "accounts"
+      ? button("导入授权", "account-import", "", "", "upload") +
+        button("添加账号", "create", "", "primary", "plus")
+      : state.view === "proxies"
+        ? button("导入代理", "proxy-import", "", "primary", "plus")
+        : state.view === "overview"
+          ? button("添加账号", "create", "", "primary", "plus")
+          : "";
+  main.innerHTML = `<div class="page-head"><div><div class="eyebrow" style="margin-bottom:10px">CONTROL PLANE / ${state.view.toUpperCase()}</div><h1>${views[state.view]}</h1><p>${descriptions[state.view]}</p></div><div class="actions">${button("刷新", "refresh", "", "", "refresh")}${extra}</div></div>${state.error ? `<div class="error-panel" role="alert"><span>${esc(state.error)}</span>${button("重试", "refresh", "", "small")}</div>` : ""}${state.loading ? '<div class="loading" role="status"><span class="spinner"></span>正在读取工作空间数据…</div>' : state.view === "overview" ? overview() : state.view === "accounts" ? accountSection(accounts()) : state.view === "models" ? modelsView() : state.view === "proxies" ? proxyView() : state.view === "usage" ? usageSection(state.data.usage?.usage) + auditView() : settingsView()}<footer class="footer"><span>RELAY / Kilo control · 私有工作空间</span><span>${state.loading ? "正在同步" : `最近读取 ${esc(date(state.updated))}`} · 仅显示 API 实际返回数据</span></footer>`;
+  main.querySelector("#settings-form")?.addEventListener("submit", saveSettings);
+}
+function proxySelector(selected) {
+  const list = proxies();
+  return `<label>绑定代理<select name="proxyId" aria-label="绑定代理" ${!Array.isArray(list) ? "disabled" : ""}><option value="">不使用代理（直连）</option>${Array.isArray(list) ? list.map((p) => `<option value="${esc(p.id)}" ${p.id === selected ? "selected" : ""}>${esc(p.name || p.id)} · ${esc(p.url)}</option>`).join("") : ""}${selected && !list?.some((p) => p.id === selected) ? `<option selected value="${esc(selected)}">${esc(selected)}（当前绑定）</option>` : ""}</select></label>${!Array.isArray(list) ? '<p class="hint">代理列表未加载，保存时保留现有绑定。请前往账号页刷新后配置。</p>' : ""}`;
+}
+function formModal(title, fields, submitText, handler) {
+  modal(
+    title,
+    `<form id="modal-form" class="form">${fields}<p class="inline-error" id="modal-error" role="alert"></p><button class="primary" type="submit">${esc(submitText)}</button></form>`,
+  );
+  const form = dialog.querySelector("form");
+  const abort = new AbortController();
+  modalCleanup = () => abort.abort();
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submit = form.querySelector("[type=submit]");
+    submit.disabled = true;
+    form.querySelector("#modal-error").textContent = "";
+    try {
+      await handler(form, abort.signal);
+    } catch (error) {
+      if (!abort.signal.aborted && form.isConnected)
+        form.querySelector("#modal-error").textContent = error.message;
+    } finally {
+      submit.disabled = false;
+    }
+  });
+}
+function confirmAction(title, description, run, danger = false) {
+  formModal(
+    title,
+    `<div class="note ${danger ? "risk" : ""}">${esc(description)}</div><label class="check-label"><input type="checkbox" required>我已理解并确认执行此操作</label>`,
+    "确认执行",
+    async (form, signal) => {
+      const result = await run(signal);
+      if (!signal.aborted) {
+        const outcome = result?.status ?? result?.action?.status;
+        if (["unknown", "pending", "failed"].includes(outcome)) {
+          closeModal();
+          modal("操作结果未确认", `<div class="note risk">服务端状态：${esc(outcome)}。不要再次发起消耗操作；请先在官方页面核实，并到调用记录处理未确认记录。</div><p class="mono">请求标识：${esc(result?.action?.requestId || "未知")}</p>`, button("查看操作记录", "open-operations"));
+          await load();
+          return;
+        }
+        closeModal();
+        toast("操作已完成");
+        await load();
+      }
+    },
+  );
+}
+const accountPath = (id) => `accounts/${encodeURIComponent(id)}`;
+async function mutate(path, body = {}, method = "POST") {
+  const result = await api(path, { method, body });
+  toast("操作已完成");
+  await load();
+  return result;
+}
+function verificationPanel(account) {
+  const ms = (value) => typeof value === "number" && Number.isFinite(value) ? value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(2)} s` : "未上报";
+  const chosenModel = (form) => form.elements.model.value === "__custom__" ? form.elements.customModel.value.trim() : form.elements.model.value;
+  let ticker;
+  const catalogAbort = new AbortController();
+  formModal(
+    `模型验证 · ${account.name || "所选账号"}`,
+    `<div class="note">仅通过此账号发送请求，不会自动切换账号。模型目录不代表当前账号拥有全部模型权限。</div><label>模型<input name="model" list="verify-model-list" required maxlength="200" autocomplete="off" placeholder="选择或输入模型 ID"><datalist id="verify-model-list"></datalist></label><p id="verify-model-hint" class="hint" role="status">正在读取模型目录…</p><label>测试内容<textarea name="prompt" required maxlength="16000" rows="4" spellcheck="false">hi</textarea></label><label class="check-label"><input type="checkbox" required>确认发送真实请求，将消耗账号模型额度</label><section id="verify-result" class="verification-result" aria-live="polite" hidden><div class="section-head"><strong id="verify-result-title">等待响应</strong><span id="verify-elapsed" class="numeric"></span></div><div id="verify-metrics" class="verification-metrics"></div><pre id="verify-output" class="verification-output"></pre></section>`,
+    "发送测试",
+    async (form, signal) => {
+      const result = form.querySelector("#verify-result"), title = form.querySelector("#verify-result-title"), output = form.querySelector("#verify-output"), metrics = form.querySelector("#verify-metrics"), elapsed = form.querySelector("#verify-elapsed");
+      const started = performance.now();
+      result.hidden = false;
+      title.textContent = "请求中";
+      output.textContent = "等待模型响应…";
+      metrics.replaceChildren();
+      elapsed.textContent = "0 ms";
+      clearInterval(ticker);
+      ticker = setInterval(() => { elapsed.textContent = `已等待 ${ms(performance.now() - started)}`; }, 200);
+      const show = (data, failed = false) => {
+        title.textContent = failed ? "请求失败" : data.status === "completed" ? "验证成功" : "输出未完整";
+        elapsed.textContent = `往返 ${ms(performance.now() - started)}`;
+        metrics.innerHTML = `<dl>${kv("实际模型", data.model || chosenModel(form))}${kv("总耗时（服务端）", ms(data.durationMs))}${kv("首个文本片段", ms(data.firstTokenMs))}${kv("输入 / 输出 Tokens", `${num(data.usage?.inputTokens)} / ${num(data.usage?.outputTokens)}`)}${kv("总 Tokens / 推理 Tokens", `${num(data.usage?.totalTokens)} / ${num(data.usage?.reasoningTokens)}`)}${kv("缓存读取 / 写入 Tokens", `${num(data.usage?.cacheReadTokens)} / ${num(data.usage?.cacheWriteTokens)}`)}${kv("结束原因", data.finishReason ?? (failed ? "请求失败" : "未上报"))}</dl>`;
+        output.textContent = data.outputText || (failed ? data.error?.message || "请求失败，未收到文本响应。" : "模型未返回文本内容。");
+      };
+      try {
+        const data = await api(`${accountPath(account.id)}/verify`, { method: "POST", body: { confirm: true, model: chosenModel(form), prompt: form.elements.prompt.value }, signal });
+        if (!signal.aborted && form.isConnected) { show(data); await load(); }
+      } catch (error) {
+        if (!signal.aborted && form.isConnected) show(error.details || { error: { message: error.message } }, true);
+        throw error;
+      } finally { clearInterval(ticker); }
+    },
+  );
+  const form = dialog.querySelector("form"), cleanup = modalCleanup;
+  const select = document.createElement("select");
+  select.name = "model";
+  select.required = true;
+  select.disabled = true;
+  select.setAttribute("aria-label", "模型");
+  select.append(new Option("正在读取模型列表…", ""));
+  form.elements.model.replaceWith(select);
+  form.querySelector("#verify-model-list").remove();
+  const customLabel = document.createElement("label");
+  customLabel.hidden = true;
+  customLabel.innerHTML = '自定义模型 ID<input name="customModel" aria-label="自定义模型 ID" maxlength="200" autocomplete="off" placeholder="输入模型 ID">';
+  select.closest("label").after(customLabel);
+  select.addEventListener("change", () => {
+    customLabel.hidden = select.value !== "__custom__";
+    form.elements.customModel.required = select.value === "__custom__";
+  });
+  modalCleanup = () => { clearInterval(ticker); catalogAbort.abort(); cleanup?.(); };
+  api("models", { signal: catalogAbort.signal }).then((catalog) => {
+    if (catalogAbort.signal.aborted || !form.isConnected) return;
+    const models = (Array.isArray(catalog.models) ? catalog.models : []).filter((model) => model.enabled !== false);
+    select.replaceChildren(...models.map((model) => new Option(`${model.name || model.id} · ${model.id}`, model.id)));
+    if (!catalog.selectionConfigured) select.append(new Option("其他模型（手动输入 ID）", "__custom__"));
+    if (models.some((model) => model.id === catalog.defaultModel)) select.value = catalog.defaultModel;
+    else if (models.length) select.value = models[0].id;
+    select.disabled = false;
+    if (!models.length && catalog.selectionConfigured) {
+      select.append(new Option("没有已启用的模型", ""));
+      form.querySelector("[type=submit]").disabled = true;
+    }
+    select.dispatchEvent(new Event("change"));
+    form.querySelector("#verify-model-hint").textContent = `目录返回 ${models.length} 个已启用模型。${catalog.selectionConfigured ? "仅能选择全局白名单中的模型；如需其他模型，请先到左侧模型列表启用。" : "请展开下拉列表选择，也可选择其他模型手动输入。"}`;
+  }).catch((error) => {
+    if (!catalogAbort.signal.aborted && form.isConnected) {
+      select.replaceChildren(new Option("手动输入模型 ID", "__custom__")); select.disabled = false; select.dispatchEvent(new Event("change"));
+      form.querySelector("#verify-model-hint").textContent = `模型目录加载失败，手动输入仍受后端白名单校验：${error.message}`;
+    }
+  });
+}
+function detail(account) {
+  const q = account.quota;
+  modal(
+    account.name || account.id,
+    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", account.email)}${kv("订阅", account.plan || q?.plan)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("额度检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("主要窗口重置", date(q?.primary?.resetAt))}${kv("次要窗口重置", date(q?.secondary?.resetAt))}${kv("主要 / 次要窗口秒数", `${text(q?.primary?.windowSeconds)} / ${text(q?.secondary?.windowSeconds)}`)}${kv("Credits", q?.credits ? `支持：${text(q.credits.supported)} / 启用：${text(q.credits.enabled)}` : null)}${kv("可用重置次数", q?.resetCredits?.availableCount)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("额度查询错误", q.errors) : ""}</dl><div class="actions">${button("编辑账号", "edit", account.id)}${button("设备授权", "login", account.id)}${button("刷新额度", "quota", account.id)}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}</div><div class="note risk">Credits 可能产生真实费用；额度重置不可撤销。下方操作均需要独立确认，系统不会自动执行。</div><div class="actions">${q?.credits?.supported === true && typeof q.credits.enabled === "boolean" ? button(q.credits.enabled ? "关闭 Credits" : "开启 Credits", "credits", account.id) : '<span class="hint">Credits 状态未知或不支持，暂不可变更。</span>'}${button("重置额度", "reset", account.id, "danger")}${button("删除账号", "delete", account.id, "danger")}</div>`,
+  );
+  const verify = document.createElement("button");
+  verify.type = "button";
+  verify.dataset.action = "verify";
+  verify.dataset.id = account.id;
+  verify.textContent = "模型验证";
+  dialog.querySelector(".actions").append(verify);
+  const summary = document.createElement("div");
+  summary.className = "note";
+  summary.innerHTML = quotaBalance(q);
+  dialog.querySelector(".modal-body").prepend(summary);
+  if (account.authState === "legacy") {
+    for (const action of ["login", "stop", "delete"]) {
+      const target = dialog.querySelector(`[data-action="${action}"]`);
+      if (target) { target.disabled = true; target.title = "现有账号由部署管理，可禁用调度；请添加新账号以使用完整管理功能。"; }
+    }
+  }
+}
+function showLoginJob(id, initial) {
+  const abort = new AbortController();
+  let latest = initial;
+  modal(
+    "设备授权",
+    '<div id="login-job"></div>',
+    button("手动刷新状态", "job-refresh", id),
+  );
+  modalCleanup = () => abort.abort();
+  const paint = (job) => {
+    latest = { ...latest, ...job };
+    job = latest;
+    const area = dialog.querySelector("#login-job");
+    if (!area) return;
+    let link = "";
+    try {
+      const url = new URL(job.url);
+      if (
+        ["https:", "http:"].includes(url.protocol) &&
+        !url.username &&
+        !url.password
+      )
+        link = `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">打开设备授权页面 ↗</a>`;
+    } catch {
+      /* Untrusted URLs are never navigable. */
+    }
+    area.innerHTML = `<div class="form"><div>${badge(job.status)}</div><p class="hint">在授权页面完成登录后，返回此处手动刷新状态。不会后台无限轮询。</p>${link}<pre>${esc(typeof job.instructions === "string" ? job.instructions : JSON.stringify(job.instructions ?? "请按授权页面提示完成登录。", null, 2))}</pre><dl>${kv("设备代码", job.userCode ?? job.code)}${kv("错误", job.error?.message ?? job.error ?? job.lastError ?? "无已报告错误")}</dl></div>`;
+  };
+  paint(initial);
+  dialog.querySelector('[data-action="job-refresh"]').onclick = async (
+    event,
+  ) => {
+    const b = event.currentTarget;
+    b.disabled = true;
+    try {
+      paint(await api(`${accountPath(id)}/login`, { signal: abort.signal }));
+      if (!abort.signal.aborted) await load();
+    } catch (error) {
+      if (!abort.signal.aborted) toast(error.message);
+    } finally {
+      b.disabled = false;
+    }
+  };
+}
+function importModal(type) {
+  const isAccount = type === "account";
+  formModal(
+    isAccount ? "导入账号授权" : "批量导入代理",
+    `${isAccount ? '<label>选择 JSON 文件<input type="file" name="file" accept=".json,application/json"></label>' : ""}<label>${isAccount ? "或粘贴授权 JSON（对象或数组）" : "每行一个代理"}<textarea name="data" spellcheck="false" autocomplete="off" placeholder="${isAccount ? "粘贴 JSON 内容；不会输出到日志" : "http://host:port\nsocks5h://user:pass@host:port\nhost:port:user:pass"}" ${isAccount ? "" : "required"}></textarea></label>${isAccount ? proxySelector("") : '<p class="hint">支持 http / https / socks5 / socks5h URL，或 host:port:user:pass。</p>'}<p class="hint">导入成功后将清空文件与粘贴内容。部分失败时只展示错误索引，请单独重试失败项。</p>`,
+    "安全导入",
+    async (form, signal) => {
+      let payload;
+      if (isAccount) {
+        let source = form.elements.data.value;
+        if (form.elements.file.files[0])
+          source = await form.elements.file.files[0].text();
+        if (signal.aborted) return;
+        let parsed;
+        try {
+          parsed = JSON.parse(source);
+        } catch {
+          throw new Error("请输入有效的 JSON 对象或数组。");
+        }
+        if (!parsed || typeof parsed !== "object")
+          throw new Error("授权数据必须为 JSON 对象或数组。");
+        payload = {
+          data: parsed,
+          ...(form.elements.proxyId.value
+            ? { proxyId: form.elements.proxyId.value }
+            : {}),
+        };
+      } else payload = { text: form.elements.data.value };
+      const result = await api(`${isAccount ? "accounts" : "proxies"}/import`, {
+        method: "POST",
+        body: payload,
+        signal,
+      });
+      if (signal.aborted) return;
+      const imported = Array.isArray(result.imported)
+        ? result.imported.length
+        : result.imported;
+      const errors = Array.isArray(result.errors) ? result.errors : [];
+      if (Number(imported) > 0 || !errors.length) form.reset();
+      closeModal();
+      modal(
+        "导入结果",
+        `<p>成功导入 ${esc(text(imported))} 项，失败 ${errors.length} 项。</p>${errors.length ? `<pre>${esc(errors.map((e) => `索引 ${text(e.index)}：${text(e.message)}`).join("\n"))}</pre>` : '<p class="hint">敏感输入已清空。</p>'}`,
+        button("关闭", "close"),
+      );
+      await load();
+    },
+  );
+}
+async function action(name, id, target) {
+  const a = accounts()?.find((item) => String(item.id) === id);
+  switch (name) {
+    case "toggle-model": {
+      if (!state.modelSelection) break;
+      if (target.checked) state.modelSelection.add(id);
+      else state.modelSelection.delete(id);
+      const count = document.querySelector("#model-selection-count");
+      if (count) count.textContent = `已选 ${state.modelSelection.size} / ${state.data.models.models.length}`;
+      break;
+    }
+    case "select-all-models":
+      state.modelSelection = new Set((state.data.models?.models ?? []).map((model) => model.id));
+      render();
+      break;
+    case "clear-models":
+      state.modelSelection = new Set();
+      render();
+      break;
+    case "save-models": {
+      if (!state.data.models?.models || !state.modelSelection) throw new Error("请等待模型列表加载完成");
+      const allowedModels = state.data.models.models.filter((model) => state.modelSelection.has(model.id)).map((model) => model.id);
+      const save = async (signal) => {
+        const result = await api("settings", { method: "PATCH", body: { allowedModels }, signal });
+        await load();
+        return result;
+      };
+      if (!allowedModels.length) confirmAction("禁用全部模型", "保存空白名单后，所有账号的 Chat、Responses、压缩和模型验证都会被拒绝。确认要禁用全部模型？", save, true);
+      else { await save(); toast(`已保存 ${allowedModels.length} 个启用模型，对所有账号生效`); }
+      break;
+    }
+    case "reveal-api-key": {
+      const field = document.querySelector("#business-api-key");
+      if (!field) break;
+      if (field.dataset.revealed === "true") {
+        field.textContent = state.data.settings?.apiKeyMasked || "********";
+        field.dataset.revealed = "false";
+        target.textContent = "显示";
+      } else {
+        const result = await api("api-key");
+        if (field.isConnected) { field.textContent = result.apiKey; field.dataset.revealed = "true"; target.textContent = "隐藏"; }
+      }
+      break;
+    }
+    case "copy-api-key": {
+      if (!navigator.clipboard?.writeText) throw new Error("浏览器不支持安全剪贴板，请先显示密钥后手动复制");
+      const result = await api("api-key");
+      await navigator.clipboard.writeText(result.apiKey);
+      toast("API Key 已复制");
+      break;
+    }
+    case "close":
+      closeModal();
+      break;
+    case "logout":
+      logout();
+      break;
+    case "menu": {
+      const sidebar = document.querySelector("#sidebar");
+      setSidebar(!sidebar.classList.contains("open"));
+      break;
+    }
+    case "refresh":
+      await load();
+      break;
+    case "all-accounts":
+      await navigate("accounts");
+      break;
+    case "detail":
+      if (a) detail(a);
+      break;
+    case "create": {
+      if (!Array.isArray(proxies())) {
+        const result = await api("proxies");
+        if (!key) return;
+        state.data.proxies = result;
+      }
+      let created;
+      formModal(
+        "添加 ChatGPT 账号",
+        `<div class="note">先创建待授权账号，再通过设备授权安全连接。无需在控制台输入 ChatGPT 密码。</div><label>账号名称<input name="name" required maxlength="120" placeholder="例如：研发工作账号"></label>${proxySelector("")}`,
+        "创建并开始授权",
+        async (form, signal) => {
+          if (!created) {
+            const result = await api("accounts", {
+              method: "POST",
+              body: {
+                name: form.elements.name.value.trim(),
+                ...(form.elements.proxyId.value
+                  ? { proxyId: form.elements.proxyId.value }
+                  : {}),
+              },
+              signal,
+            });
+            created = result.account || result;
+          }
+          if (created.id == null)
+            throw new Error("创建响应缺少账号 ID，请刷新列表后继续授权。");
+          const job = await api(`${accountPath(created.id)}/login`, {
+            method: "POST",
+            body: {},
+            signal,
+          });
+          if (!signal.aborted) {
+            showLoginJob(created.id, job);
+            await load();
+          }
+        },
+      );
+      break;
+    }
+    case "edit":
+      if (!a) break;
+      if (!Array.isArray(proxies())) {
+        state.data.proxies = await api("proxies");
+        if (!key) return;
+      }
+      formModal(
+        "编辑账号",
+        `<label>账号名称<input name="name" required maxlength="120" value="${esc(a.name)}"></label>${proxySelector(a.proxyId)}<label class="check-label"><input name="enabled" type="checkbox" ${a.enabled ? "checked" : ""}>启用账号调度</label>`,
+        "保存更改",
+        async (form, signal) => {
+          await api(accountPath(id), {
+            method: "PATCH",
+            body: {
+              name: form.elements.name.value.trim(),
+              enabled: form.elements.enabled.checked,
+              ...(!form.elements.proxyId.disabled
+                ? { proxyId: form.elements.proxyId.value || null }
+                : {}),
+            },
+            signal,
+          });
+          if (!signal.aborted) {
+            closeModal();
+            toast("账号已更新");
+            await load();
+          }
+        },
+      );
+      break;
+    case "account-import":
+      if (!Array.isArray(proxies())) {
+        state.data.proxies = await api("proxies");
+        if (!key) return;
+      }
+      importModal("account");
+      break;
+    case "proxy-import":
+      importModal("proxy");
+      break;
+    case "login": {
+      const job = await api(`${accountPath(id)}/login`, {
+        method: "POST",
+        body: {},
+      });
+      if (key) {
+        showLoginJob(id, job);
+        await load();
+      }
+      break;
+    }
+    case "quota":
+    case "quota-inline": {
+      const result = await api(`${accountPath(id)}/quota`, {
+        method: "POST",
+        body: {},
+      });
+      if (!key) break;
+      await load();
+      const current = accounts()?.find((item) => String(item.id) === id);
+      if (name === "quota-inline") {
+        if (current) { current.quota = result.quota; current.quotaCheckedAt = result.quota?.checkedAt; render(); }
+        toast(result.quota?.errors?.length ? "额度查询完成，部分设置不可用" : "额度查询已完成");
+        break;
+      }
+      if (current)
+        detail({
+          ...current,
+          quota: result.quota,
+          quotaCheckedAt: result.quota?.checkedAt,
+        });
+      toast("额度查询已完成");
+      break;
+    }
+    case "verify":
+      if (a) verificationPanel(a);
+      break;
+    case "open-operations":
+      await navigate("usage");
+      break;
+    case "acknowledge":
+      confirmAction("人工核实未确认操作", "只有在官方页面核实过上次操作的结果后才能继续。此操作只解除本地保护锁，不会恢复积分或重置卡，也不代表上游操作成功。", (signal) => api(`actions/${encodeURIComponent(id)}/acknowledge`, { method: "POST", body: { confirm: true }, signal }), true);
+      break;
+    case "start":
+    case "stop":
+      await mutate(`${accountPath(id)}/${name}`);
+      if (key) closeModal();
+      break;
+    case "toggle":
+      if (a) {
+        await mutate(accountPath(id), { enabled: !a.enabled }, "PATCH");
+        if (key) closeModal();
+      }
+      break;
+    case "delete":
+      confirmAction(
+        "删除账号",
+        `将删除账号「${a?.name || id}」、凭据及独立运行容器。未完成或失败的设备授权会一并取消；正在执行的推理仍会阻止删除。此操作不可撤销。`,
+        (signal) => api(accountPath(id), { method: "DELETE", signal }),
+        true,
+      );
+      break;
+    case "credits": {
+      if (
+        typeof a?.quota?.credits?.enabled !== "boolean" ||
+        a.quota.credits.supported !== true
+      )
+        break;
+      const requestId = crypto.randomUUID();
+      confirmAction(
+        a.quota.credits.enabled ? "关闭 Credits" : "开启 Credits",
+        a.quota.credits.enabled
+          ? "关闭后不再允许使用 Credits 补充调用。此操作将更改账号真实计费设置。"
+          : "开启 Credits 可能在订阅额度用尽后消耗余额并产生真实费用。请确认你有权使用此账号的付费余额。",
+        (signal) =>
+          api(`${accountPath(id)}/credits`, {
+            method: "PATCH",
+            body: {
+              enabled: !a.quota.credits.enabled,
+              confirm: true,
+              requestId,
+            },
+            signal,
+          }),
+        true,
+      );
+      break;
+    }
+    case "reset": {
+      const requestId = crypto.randomUUID();
+      confirmAction(
+        "不可撤销：重置额度",
+        `重置账号「${a?.name || id}」将消耗真实重置权益。可用次数：${text(a?.quota?.resetCredits?.availableCount)}。该操作不可撤销，实际是否可重置由服务端验证。`,
+        (signal) =>
+          api(`${accountPath(id)}/reset`, {
+            method: "POST",
+            body: { confirm: true, requestId },
+            signal,
+          }),
+        true,
+      );
+      break;
+    }
+    case "proxy-test": {
+      const result = await api(`proxies/${encodeURIComponent(id)}/test`, {
+        method: "POST",
+        body: {},
+      });
+      if (!key) break;
+      modal(
+        "代理检测结果",
+        `<div>${checkView(result.check)}</div>`,
+        button("关闭", "close"),
+      );
+      await load();
+      break;
+    }
+    case "proxy-delete":
+      confirmAction(
+        "删除代理",
+        "删除此出口代理可能影响绑定账号的网络连接。请先确认账号绑定情况。",
+        (signal) =>
+          api(`proxies/${encodeURIComponent(id)}`, {
+            method: "DELETE",
+            signal,
+          }),
+        true,
+      );
+      break;
+  }
+}
+async function navigate(view) {
+  if (!Object.hasOwn(views, view)) return;
+  closeModal();
+  state.view = view;
+  state.data = {};
+  state.search = "";
+  state.error = "";
+  shell();
+  document.querySelector("#main").focus();
+  await load();
+}
+document.addEventListener("click", async (event) => {
+  const view = event.target.closest("[data-view]");
+  if (view) {
+    await navigate(view.dataset.view);
+    return;
+  }
+  const target = event.target.closest("[data-action]");
+  if (!target || target.disabled || target.dataset.action === "job-refresh")
+    return;
+  target.disabled = true;
+  try {
+    await action(target.dataset.action, target.dataset.id, target);
+  } catch (error) {
+    if (error.name !== "AbortError" && key) toast(error.message);
+  } finally {
+    target.disabled = false;
+  }
+});
+document.addEventListener("input", (event) => {
+  if (event.target.id !== "search") return;
+  const input = event.target;
+  const position = input.selectionStart;
+  state.search = input.value;
+  render();
+  const replacement = document.querySelector("#search");
+  replacement.focus();
+  replacement.setSelectionRange(position, position);
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    const inside = document
+      .querySelector("#sidebar")
+      ?.contains(document.activeElement);
+    setSidebar(false);
+    if (inside) document.querySelector(".menu-toggle")?.focus();
+  }
+});
+window.addEventListener("pagehide", () => {
+  controller?.abort();
+  closeModal();
+});
+if (key) {
+  shell();
+  load();
+} else login();

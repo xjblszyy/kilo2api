@@ -1,0 +1,124 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { EventEmitter } from "node:events"
+import { parseChat, parseResponses, writeResponses, writeChat } from "./openai.mjs"
+
+const defaults = { model: "test" }
+const chat = (extra = {}) => ({ messages: [{ role: "user", content: "hello" }], ...extra })
+const response = (extra = {}) => ({ input: "hello", ...extra })
+
+test("rejects unsupported content and tool semantics instead of silently losing input", () => {
+  assert.throws(() => parseChat(chat({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "x" } }] }] }), defaults), /content/)
+  assert.throws(() => parseChat(chat({ tools: [{ type: "web_search" }] }), defaults), /tool/)
+  assert.throws(() => parseResponses(response({ parallel_tool_calls: true }), defaults, new Map()), /parallel_tool_calls/)
+  assert.throws(() => parseResponses(response({ tool_choice: "required" }), defaults, new Map()), /tool_choice/)
+})
+
+test("validates malformed input as client errors", () => {
+  for (const body of [null, [], { messages: [null] }, chat({ tools: {} }), chat({ messages: [] })]) {
+    assert.throws(() => parseChat(body, defaults), (err) => err.status === 400)
+  }
+  assert.throws(() => parseResponses({ input: [null] }, defaults, new Map()), (err) => err.status === 400)
+})
+
+test("restores gateway compaction items as context and keeps later input", () => {
+  const turn = parseResponses({ input: [{ type: "compaction", encrypted_content: "sealed" }, { role: "user", content: "next" }] }, {
+    ...defaults, compaction: { open: (value) => { assert.equal(value, "sealed"); return { summary: "prior context" } } },
+  }, new Map())
+  assert.match(turn.history[0].text, /prior context/)
+  assert.equal(turn.history[1].text, "next")
+  assert.throws(() => parseResponses({ input: [{ type: "compaction", encrypted_content: "foreign" }] }, defaults, new Map()), /compaction/)
+})
+
+test("compact parsing accepts completed assistant tail but normal generation does not", () => {
+  const body = { input: [{ role: "user", content: "q" }, { role: "assistant", content: "a" }] }
+  assert.throws(() => parseResponses(body, defaults, new Map()), /end/)
+  assert.equal(parseResponses(body, { ...defaults, forCompaction: true }, new Map()).history.length, 2)
+})
+
+test("maps generation controls and tool_choice none", () => {
+  const turn = parseResponses(response({ reasoning: { effort: "high" }, max_output_tokens: 42, tool_choice: "none", tools: [{ type: "function", name: "f", parameters: {} }] }), defaults, new Map())
+  assert.deepEqual(turn.generation, { reasoningEffort: "high", maxOutputTokens: 42 })
+  assert.deepEqual(turn.tools, [])
+})
+
+test("tool results must resolve every pending call before generation", () => {
+  const input = [{ type: "function_call", call_id: "a", name: "f", arguments: "{}" }, { type: "function_call", call_id: "b", name: "f", arguments: "{}" }, { type: "function_call_output", call_id: "a", output: "ok" }]
+  assert.throws(() => parseResponses({ input }, defaults, new Map()), /tool/)
+})
+
+function sink() {
+  return { statusCode: 0, headers: {}, body: "", writeHead(status, headers) { this.statusCode = status; this.headers = headers }, write(value) { this.body += value; return true }, end(value = "") { this.body += value } }
+}
+async function* events(values) { yield* values }
+
+test("store false prevents Responses history retention", async () => {
+  const store = new Map()
+  const res = sink()
+  await writeResponses(events([{ type: "text", delta: "ok" }, { type: "done", finish: "stop" }]), res, { model: "test", turn: { history: [], store: false }, stream: false, store })
+  assert.equal(res.statusCode, 200)
+  assert.equal(store.size, 0)
+})
+
+test("missing terminal generation event cannot become successful response", async () => {
+  for (const writer of [writeResponses, writeChat]) {
+    const res = sink()
+    await writer(events([{ type: "text", delta: "partial" }]), res, { model: "test", turn: { history: [] }, stream: false, store: new Map() })
+    assert.equal(res.statusCode, 502)
+  }
+})
+
+test("SSE Responses has ordered events and exactly one successful terminal", async () => {
+  const res = sink()
+  await writeResponses(events([{ type: "text", delta: "ok" }, { type: "done", finish: "stop" }]), res, { model: "test", turn: { history: [] }, stream: true, store: new Map() })
+  const frames = res.body.split("\n\n").filter(Boolean).map((frame) => JSON.parse(frame.split("\n").find((line) => line.startsWith("data:")).slice(5)))
+  assert.deepEqual(frames.map((f) => f.sequence_number), frames.map((_, i) => i))
+  assert.equal(frames.at(-1).type, "response.completed")
+})
+
+test("output limit is incomplete, not a completed response", async () => {
+  const res = sink()
+  await writeResponses(events([{ type: "text", delta: "partial" }, { type: "done", finish: "length" }]), res, { model: "test", turn: { history: [] }, stream: false, store: new Map() })
+  const value = JSON.parse(res.body)
+  assert.equal(value.status, "incomplete")
+  assert.equal(value.incomplete_details.reason, "max_output_tokens")
+})
+
+test("SSE output waits for writable drain and disconnect breaks blocked writes", async () => {
+  const res = Object.assign(new EventEmitter(), sink())
+  let writes = 0
+  res.write = function(value) {
+    this.body += value
+    if (++writes === 1) { setImmediate(() => this.emit("drain")); return false }
+    return true
+  }
+  await writeChat(events([{ type: "text", delta: "ok" }, { type: "done", finish: "stop" }]), res, { model: "test", stream: true })
+  assert.equal(res.listenerCount("drain"), 0)
+  const disconnected = Object.assign(new EventEmitter(), sink())
+  disconnected.write = () => { setImmediate(() => disconnected.emit("close")); return false }
+  await assert.rejects(writeChat(events([{ type: "text", delta: "ok" }]), disconnected, { model: "test", stream: true }), /closed/)
+})
+
+test("continuation retains input developer messages but not top-level instructions", async () => {
+  const store = new Map()
+  const turn = parseResponses({ instructions: "only this turn", input: [{ role: "developer", content: "persistent constraint" }, { role: "user", content: "q" }] }, defaults, store)
+  const res = sink()
+  await writeResponses(events([{ type: "text", delta: "a" }, { type: "done", finish: "stop" }]), res, { model: "test", turn, stream: false, store })
+  const next = parseResponses({ previous_response_id: JSON.parse(res.body).id, input: "next" }, defaults, store)
+  assert.match(next.instructions, /persistent constraint/)
+  assert.doesNotMatch(next.instructions, /only this turn/)
+})
+
+test("malformed tool history is a client error, never silently repaired", () => {
+  for (const tool_calls of ["invalid", [null], [{ id: "a", type: "function", function: { name: "f", arguments: "not json" } }]]) {
+    assert.throws(() => parseChat(chat({ messages: [{ role: "assistant", tool_calls }, { role: "user", content: "hi" }] }), defaults), (err) => err.status === 400)
+  }
+  assert.throws(() => parseResponses({ input: [{ type: "function_call", call_id: "a", name: "f", arguments: "[]" }, { type: "function_call_output", call_id: "a", output: "ok" }] }, defaults, new Map()), (err) => err.status === 400)
+})
+
+test("Responses continuation restores account affinity", async () => {
+  const store = new Map(), res = sink()
+  await writeResponses(events([{ type: "text", delta: "ok" }, { type: "done", finish: "stop" }]), res, { model: "test", turn: { accountId: "account-a", history: [] }, store })
+  const next = parseResponses({ previous_response_id: JSON.parse(res.body).id, input: "next" }, defaults, store)
+  assert.equal(next.accountId, "account-a")
+})

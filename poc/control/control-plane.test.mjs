@@ -1,0 +1,267 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { createControlStore } from "./control-store.mjs"
+import { createControlPlane } from "./control-plane.mjs"
+
+function fixture(t, overrides = {}) {
+  const store = createControlStore({ file: ":memory:", key: "test-key".repeat(8) })
+  t.after(() => store.close())
+  const runtimes = {
+    status: () => ({ state: "stopped", active: 0 }), busy: () => false,
+    start: async () => ({}), stop: async () => {},
+    readAuth: async (id) => store.getAccountAuth(id),
+    async *runTurn() { yield { type: "text", delta: "OK" }; yield { type: "done", finish: "stop", usage: { input: 2, output: 1 } } },
+    ...overrides.runtimes,
+  }
+  const quota = { query: async () => ({ primary: { usedPercent: 20 }, errors: [], checkedAt: Date.now() }), testProxy: async () => ({ ok: true }), setCredits: async () => ({ status: "confirmed" }), reset: async () => ({ status: "confirmed", windowsReset: 1 }), ...overrides.quota }
+  const plane = createControlPlane({ store, runtimes, quota, config: { model: "test", port: 8790, maxConcurrent: 4, thresholdTokens: 0, apiKey: "public-key-example-sensitive", ...overrides.config }, getModels: overrides.getModels, settingsManager: overrides.settingsManager })
+  async function request(method, path, body = {}) {
+    const res = { writeHead(status) { this.status = status }, end(value) { this.body = JSON.parse(value) } }
+    await plane.handle({ method }, res, new URL(path, "http://localhost"), async () => body)
+    return res
+  }
+  return { plane, store, request }
+}
+
+test("imports credentials, deduplicates identity and never returns tokens", async (t) => {
+  const { request, store } = fixture(t)
+  const row = { access_token: "SECRET", refresh_token: "PRIVATE", account_id: "workspace" }
+  const first = await request("POST", "/admin/control/accounts/import", { data: [row, row] })
+  assert.equal(first.status, 200)
+  assert.equal(first.body.imported.length, 1)
+  assert.equal(first.body.errors.length, 1)
+  assert.doesNotMatch(JSON.stringify(first.body), /SECRET|PRIVATE/)
+  assert.equal(store.listAccounts().length, 1)
+  assert.equal(store.getAccountAuth(first.body.imported[0].id).access, "SECRET")
+})
+
+test("proxy import deduplicates, masks secrets and prevents deleting a bound proxy", async (t) => {
+  const { request } = fixture(t)
+  const first = await request("POST", "/admin/control/proxies/import", { text: "http://u:SECRET@proxy.test:8080" })
+  assert.doesNotMatch(JSON.stringify(first.body), /SECRET/)
+  const proxyId = first.body.imported[0].id
+  await request("POST", "/admin/control/accounts", { name: "account", proxyId })
+  await assert.rejects(request("DELETE", `/admin/control/proxies/${proxyId}`), (err) => err.status === 409)
+})
+
+test("quota persists real snapshot without treating errors as zero", async (t) => {
+  const { request, store } = fixture(t)
+  const account = store.createAccount({ name: "account" })
+  const result = await request("POST", `/admin/control/accounts/${account.id}/quota`)
+  assert.equal(result.body.quota.primary.usedPercent, 20)
+  assert.equal(store.getAccount(account.id).quota.primary.usedPercent, 20)
+})
+
+test("reset requires explicit confirmation and is persistently idempotent", async (t) => {
+  let resets = 0
+  const { request, store } = fixture(t, { quota: { reset: async () => { resets++; return { status: "confirmed", windowsReset: 1 } } } })
+  const account = store.createAccount({ name: "account" })
+  const path = `/admin/control/accounts/${account.id}/reset`
+  await assert.rejects(request("POST", path), (err) => err.status === 400)
+  const body = { confirm: true, requestId: "test-request-12345678" }
+  await request("POST", path, body)
+  await request("POST", path, body)
+  assert.equal(resets, 1)
+})
+
+test("routing pins account continuations and records usage", async (t) => {
+  const { plane, store } = fixture(t)
+  const first = store.createAccount({ name: "one", authState: "ready" })
+  const second = store.createAccount({ name: "two", authState: "ready" })
+  const turn = plane.selectAccount({ model: "test", history: [], tools: [] }, first.id)
+  assert.equal(turn.accountId, first.id)
+  await Array.fromAsync(plane.runTurn(turn))
+  assert.equal(store.listUsage()[0].accountId, first.id)
+  assert.equal(store.overview().requestCount, 1)
+  assert.throws(() => plane.selectAccount(turn, second.id), (err) => err.status === 409)
+  store.updateAccount(first.id, { enabled: false })
+  assert.throws(() => plane.selectAccount(turn), (err) => err.status === 409)
+})
+
+test("proxy/account mutations cannot race active runtime or authorization", async (t) => {
+  const { request, store } = fixture(t, { runtimes: { busy: () => true } })
+  const account = store.createAccount({ name: "account" })
+  await assert.rejects(request("PATCH", `/admin/control/accounts/${account.id}`, { enabled: false }), (err) => err.status === 409)
+})
+
+test("stateless Chat tool output stays on the account which issued its call", async (t) => {
+  const { plane, store } = fixture(t, { runtimes: { async *runTurn() { yield { type: "tool_call", id: "native-call", name: "f", arguments: "{}" }; yield { type: "done", finish: "tool_calls" } } } })
+  store.createAccount({ name: "one", authState: "ready" })
+  const second = store.createAccount({ name: "two", authState: "ready" })
+  await Array.fromAsync(plane.runTurn({ accountId: second.id, model: "test", history: [], tools: [] }))
+  const resumed = plane.selectAccount({ model: "test", history: [{ role: "assistant", calls: [{ id: "native-call", name: "f", arguments: "{}", output: "ok" }] }], tools: [] })
+  assert.equal(resumed.accountId, second.id)
+})
+
+test("deleting an account locks scheduling until files and metadata are removed", async (t) => {
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const { plane, request, store } = fixture(t, { runtimes: { remove: () => gate } })
+  const account = store.createAccount({ name: "delete", authState: "ready" })
+  const deleting = request("DELETE", `/admin/control/accounts/${account.id}`)
+  await new Promise(setImmediate)
+  assert.throws(() => plane.selectAccount({ accountId: account.id }), (err) => err.status === 409)
+  release()
+  await deleting
+  assert.equal(store.listAccounts().length, 0)
+})
+
+test("confirmed verification bypasses stale cached quota but normal generation does not", async (t) => {
+  const { plane, request, store } = fixture(t)
+  const account = store.createAccount({ name: "blocked", authState: "ready" })
+  store.updateAccount(account.id, { quota: { allowed: false, limitReached: true } })
+  assert.throws(() => plane.selectAccount({ accountId: account.id }), (err) => err.status === 429)
+  const verified = await request("POST", `/admin/control/accounts/${account.id}/verify`, { confirm: true })
+  assert.equal(verified.body.verified, true)
+  assert.equal(store.getAccount(account.id).quota, null)
+})
+
+test("unknown asset mutation blocks fresh IDs until explicitly acknowledged", async (t) => {
+  let resets = 0
+  const { request, store } = fixture(t, { quota: { reset: async () => { resets++; return { status: "unknown", dispatched: true } } } })
+  const account = store.createAccount({ name: "account" })
+  const path = `/admin/control/accounts/${account.id}/reset`
+  const firstId = "first-request-12345678"
+  await request("POST", path, { confirm: true, requestId: firstId })
+  await assert.rejects(request("POST", path, { confirm: true, requestId: "second-request-12345678" }), (err) => err.status === 409)
+  assert.equal(resets, 1)
+  await request("POST", `/admin/control/actions/${firstId}/acknowledge`, { confirm: true })
+  await request("POST", path, { confirm: true, requestId: "third-request-12345678" })
+  assert.equal(resets, 2)
+})
+
+test("verification model catalog exposes model IDs without provider secrets", async (t) => {
+  const { request } = fixture(t, { getModels: async () => [{ id: "test", name: "Default", key: "PRIVATE" }, { id: "other", name: "Other" }] })
+  const res = await request("GET", "/admin/control/models")
+  assert.equal(res.status, 200)
+  assert.equal(res.body.defaultModel, "test")
+  assert.deepEqual(res.body.models.map(({ id, name }) => ({ id, name })), [{ id: "test", name: "Default" }, { id: "other", name: "Other" }])
+  assert.doesNotMatch(JSON.stringify(res.body), /PRIVATE/)
+})
+
+test("verification forwards selected model and edited prompt and returns response metrics", async (t) => {
+  let received
+  const { request, store } = fixture(t, { runtimes: { async *runTurn(id, turn) {
+    received = turn
+    yield { type: "text", delta: "Hello " }
+    yield { type: "text", delta: "world" }
+    yield { type: "done", finish: "stop", usage: { input: 3, output: 2, reasoning: 1, cache: { read: 5, write: 0 } } }
+  } } })
+  const account = store.createAccount({ name: "test", authState: "ready" })
+  const res = await request("POST", `/admin/control/accounts/${account.id}/verify`, { confirm: true, model: "openai/other", prompt: "edited input" })
+  assert.equal(received.model, "other")
+  assert.equal(received.history[0].text, "edited input")
+  assert.equal(res.body.outputText, "Hello world")
+  assert.equal(res.body.model, "other")
+  assert.equal(res.body.status, "completed")
+  assert.equal(res.body.finishReason, "stop")
+  assert.ok(res.body.durationMs >= 0)
+  assert.ok(res.body.firstTokenMs >= 0)
+  assert.deepEqual(res.body.usage, { inputTokens: 3, outputTokens: 2, totalTokens: 5, reasoningTokens: 1, cacheReadTokens: 5, cacheWriteTokens: 0 })
+})
+
+test("verification defaults prompt to hi and rejects invalid form values before inference", async (t) => {
+  let calls = 0, prompt
+  const { request, store } = fixture(t, { runtimes: { async *runTurn(id, turn) { calls++; prompt = turn.history[0].text; yield { type: "done", finish: "stop" } } } })
+  const account = store.createAccount({ name: "test", authState: "ready" })
+  const path = `/admin/control/accounts/${account.id}/verify`
+  const res = await request("POST", path, { confirm: true })
+  assert.equal(prompt, "hi")
+  assert.equal(res.body.firstTokenMs, null)
+  assert.equal(res.body.usage.inputTokens, null)
+  for (const body of [{ confirm: true, prompt: " " }, { confirm: true, prompt: "x".repeat(16001) }, { confirm: true, model: "anthropic/other" }, { confirm: true, model: {} }])
+    await assert.rejects(request("POST", path, body), (err) => err.status === 400)
+  assert.equal(calls, 1)
+})
+
+test("truncated and interrupted verification cannot report success or clear quota", async (t) => {
+  for (const terminal of [undefined, { type: "done", finish: "length" }, { type: "error", status: 429, code: "upstream_rate_limited", message: "upstream limit" }]) {
+    const { request, store } = fixture(t, { runtimes: { async *runTurn() { yield { type: "text", delta: "partial" }; if (terminal) yield terminal } } })
+    const account = store.createAccount({ name: "test", authState: "ready" })
+    store.updateAccount(account.id, { quota: { allowed: false } })
+    const res = await request("POST", `/admin/control/accounts/${account.id}/verify`, { confirm: true })
+    assert.equal(res.body.verified, false)
+    assert.equal(res.body.outputText, "partial")
+    assert.notEqual(store.getAccount(account.id).quota, null)
+    assert.ok(res.body.durationMs >= 0)
+    if (!terminal) assert.equal(res.status, 502)
+    if (terminal?.type === "error") assert.equal(res.status, 429)
+    if (terminal?.finish === "length") assert.equal(res.body.status, "incomplete")
+  }
+})
+
+test("confirmed deletion cancels a stale authorization lock but never active inference", async (t) => {
+  let active = 0, stopped
+  const { request, store } = fixture(t, { runtimes: { busy: () => true, status: () => ({ state: "running", active }), stop: async (id, options) => { stopped = options } } })
+  const account = store.createAccount({ name: "authorization pending", authState: "ready" })
+  active = 1
+  await assert.rejects(request("DELETE", `/admin/control/accounts/${account.id}`), (err) => err.status === 409)
+  assert.equal(stopped, undefined)
+  active = 0
+  const deleted = await request("DELETE", `/admin/control/accounts/${account.id}`)
+  assert.equal(deleted.body.deleted, true)
+  assert.equal(stopped.cancelAuthorization, true)
+})
+
+test("settings edits go through the env writer and return effective values", async (t) => {
+  const values = { defaultModel: "test", maxConcurrent: 4, maxRunningRuntimes: 8, accountImportLimit: 500 }
+  const { request } = fixture(t, { settingsManager: { read: () => values, update: async (patch) => { Object.assign(values, patch); return { settings: { ...values }, updated: Object.keys(patch) } } } })
+  const saved = await request("PATCH", "/admin/control/settings", { defaultModel: "other", maxConcurrent: 2, maxRunningRuntimes: 3, accountImportLimit: 10 })
+  assert.equal(saved.body.settings.defaultModel, "other")
+  const actual = await request("GET", "/admin/control/settings")
+  assert.equal(actual.body.defaultModel, "other")
+  assert.equal(actual.body.maxConcurrent, 2)
+  assert.equal(actual.body.limits.maxRunningRuntimes, 3)
+  assert.equal(actual.body.limits.accountImport, 10)
+})
+
+test("settings mask the API key while explicit reveal is audited without storing the key", async (t) => {
+  const { request, store } = fixture(t)
+  const settings = await request("GET", "/admin/control/settings")
+  assert.doesNotMatch(JSON.stringify(settings.body), /public-key-example-sensitive/)
+  assert.equal(settings.body.apiKeyConfigured, true)
+  assert.match(settings.body.apiKeyMasked, /public/)
+  assert.equal(settings.body.concurrencyScope, "gateway_all_accounts")
+  const key = await request("GET", "/admin/control/api-key")
+  assert.equal(key.body.apiKey, "public-key-example-sensitive")
+  assert.equal(store.listAudit()[0].action, "api_key.reveal")
+  assert.doesNotMatch(JSON.stringify(store.listAudit()), /public-key-example-sensitive/)
+})
+
+test("generation concurrency is shared by all accounts including verification", async (t) => {
+  const { plane, store } = fixture(t)
+  const accounts = [store.createAccount({ name: "one", authState: "ready" }), store.createAccount({ name: "two", authState: "ready" })]
+  const active = []
+  try {
+    for (let i = 0; i < 4; i++) {
+      const iterator = plane.runTurn({ accountId: accounts[i % 2].id, model: "test", protocol: "verification", history: [], tools: [] })
+      active.push(iterator)
+      assert.equal((await iterator.next()).value.type, "text")
+    }
+    const blocked = await Array.fromAsync(plane.runTurn({ accountId: accounts[1].id, model: "test", history: [], tools: [] }))
+    assert.equal(blocked[0].status, 429)
+    assert.equal(blocked[0].code, "gateway_busy")
+  } finally { for (const iterator of active) await iterator.return() }
+  assert.equal(plane.active(accounts[0].id), 0)
+})
+
+test("global model selection marks the catalog and rejects disallowed models for every account", async (t) => {
+  let generated = 0
+  const { plane, request, store } = fixture(t, { config: { allowedModels: ["test"] }, getModels: async () => [{ id: "test", name: "Test" }, { id: "blocked", name: "Blocked" }], runtimes: { async *runTurn() { generated++; yield { type: "done", finish: "stop" } } } })
+  const accounts = [store.createAccount({ name: "one", authState: "ready" }), store.createAccount({ name: "two", authState: "ready" })]
+  const catalog = await request("GET", "/admin/control/models")
+  assert.equal(catalog.body.selectionConfigured, true)
+  assert.deepEqual(catalog.body.models.map((m) => [m.id, m.enabled]), [["test", true], ["blocked", false]])
+  for (const account of accounts) {
+    for (const protocol of ["chat", "responses", "compaction", "verification"]) assert.throws(() => plane.selectAccount({ accountId: account.id, protocol, model: "blocked", quotaProbe: true }), (err) => err.code === "model_not_allowed")
+    await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/verify`, { confirm: true, model: "blocked" }), (err) => err.code === "model_not_allowed")
+  }
+  assert.equal(generated, 0)
+  assert.equal(plane.selectAccount({ model: "test" }).model, "test")
+})
+
+test("an explicitly empty global model list disables every model", async (t) => {
+  const { plane, store } = fixture(t, { config: { allowedModels: [] } })
+  store.createAccount({ name: "one", authState: "ready" })
+  assert.throws(() => plane.selectAccount({ model: "test" }), (err) => err.code === "model_not_allowed")
+})

@@ -1,0 +1,23 @@
+services:
+  kilo-runtime:
+    build: ./runtime
+    image: kilo2api-runtime:poc
+    container_name: kilo2api-runtime
+    environment:
+      KILO_SERVER_USERNAME: kilo
+      KILO_SERVER_PASSWORD: ${KILO_SERVER_PASSWORD:?set in .env}
+      KILO2API_CONTROL_URL: ${KILO2API_CONTROL_URL:-http://host.docker.internal:8790}
+      KILO2API_INTERNAL_TOKEN: ${KILO2API_INTERNAL_TOKEN:?set in .env}
+      # Upstream egress proxy (the host's local proxy); the control API is reached directly.
+      HTTPS_PROXY: ${RUNTIME_HTTPS_PROXY:-}
+      HTTP_PROXY: ${RUNTIME_HTTPS_PROXY:-}
+      NO_PROXY: host.docker.internal,localhost,127.0.0.1
+    volumes:
+      # Isolated Kilo data dir holding the pre-seeded OAuth state (auth.json).
+      - ./runtime-data/kilo:/root/.local/share/kilo
+    ports:
+      # Runtime is only reachable from this machine; clients go through the control API.
+      - "127.0.0.1:4096:4096"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

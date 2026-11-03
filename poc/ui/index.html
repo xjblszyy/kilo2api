@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <meta name="referrer" content="no-referrer" />
+    <title>RELAY · Kilo Control</title>
+    <link rel="stylesheet" href="/console/style.css" />
+    <script type="module" src="/console/app.js"></script>
+  </head>
+  <body>
+    <a class="skip" href="#main">跳至主要内容</a>
+    <div id="app"></div>
+    <div
+      id="toast"
+      class="toast"
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      hidden
+    ></div>
+    <dialog id="dialog" aria-labelledby="dialog-title"></dialog>
+    <noscript>此控制台需要启用 JavaScript 才能连接管理 API。</noscript>
+  </body>
+</html>
