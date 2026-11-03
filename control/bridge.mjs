@@ -1,3 +1,4 @@
+import { PROVIDER, toRuntimeModel } from "./provider.mjs"
 // One client request = one Kilo turn.
 //
 // Neutral conversation format shared by the OpenAI adapters:
@@ -107,7 +108,7 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
       stop = kilo.listen(sessionID, translate(push, toClient))
       await bounded(() => kilo.start({ signal: controller.signal }), controller.signal)
       await call("POST", `/session/${sessionID}/prompt_async`, {
-        model: { providerID: "openai", modelID: turn.model },
+        model: { providerID: PROVIDER, modelID: toRuntimeModel(turn.model) },
         // Placeholder only: the bridge plugin replaces the whole history before the LLM call.
         parts: [{ type: "text", text: "(kilo2api)" }],
       })

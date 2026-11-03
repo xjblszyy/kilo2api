@@ -1,0 +1,21 @@
+.DS_Store
+node_modules/
+.env
+.env.*
+!.env.example
+.settings-*.tmp
+*.log
+*.pid
+
+# Local runtime state: credentials, sqlite, vendored Kilo binary
+/runtime-data/
+/control-data/
+/runtime/vendor/
+
+# Local tooling
+/.agents/
+/.claude/
+/agent/
+/skills-lock.json
+/docs/acc-and-hait-c2a/
+/.run/

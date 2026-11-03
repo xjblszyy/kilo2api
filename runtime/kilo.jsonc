@@ -1,0 +1,16 @@
+{
+  "$schema": "https://app.kilo.ai/config.json",
+  "autoupdate": false,
+  "share": "disabled",
+  "snapshot": false,
+  // Inference goes only through the Kilo gateway (ai-gateway.kilo.ai) with this
+  // account's Kilo credentials; Kilo routes OpenAI models to the account's linked
+  // ChatGPT subscription (BYOK). No other provider may be selected.
+  "enabled_providers": ["kilo"],
+  // The gateway owns compaction; runtime auto-continue would create extra turns.
+  "compaction": { "auto": false, "prune": false },
+  // Deny every built-in tool by default; each bridge session re-allows only its own MCP tools.
+  "permission": {
+    "*": "deny"
+  }
+}

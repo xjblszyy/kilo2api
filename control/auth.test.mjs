@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { createAccountAuth } from "./auth.mjs"
 
-const methods = { openai: [{ type: "oauth", label: "ChatGPT browser" }, { type: "oauth", label: "ChatGPT headless" }, { type: "api", label: "API key" }] }
+const methods = { kilo: [{ type: "api", label: "API key" }, { type: "oauth", label: "Kilo Gateway (Device Authorization)" }] }
 function sink() { return { writeHead(status) { this.status = status }, end(body) { this.body = JSON.parse(body) } } }
 const request = async (auth, method, path, body = {}) => {
   const res = sink()
@@ -16,13 +16,15 @@ test("device login preserves original method index and invokes callback once", a
   const auth = createAccountAuth({ kilo: { call: async (method, path, body) => {
     calls.push({ method, path, body })
     if (path === "/provider/auth") return methods
-    if (path.endsWith("/authorize")) return { url: "https://auth.openai.com/codex/device", method: "auto", instructions: "Enter code: test" }
+    if (path.endsWith("/authorize")) return { url: "https://app.kilo.ai/device-auth?code=TEST", method: "auto", instructions: "Open it and enter code: POLL-SECRET" }
     if (path.endsWith("/callback")) return await new Promise((resolve) => { finish = resolve })
-    return { connected: ["openai"], all: [{ id: "openai", key: "SECRET", models: { test: {} } }] }
+    return { connected: ["kilo"], all: [{ id: "kilo", key: "SECRET", models: { test: {} } }] }
   } } })
   const login = await request(auth, "POST", "/admin/auth/login")
   assert.equal(login.status, 202)
   assert.equal(login.body.method, 1)
+  assert.equal(login.body.userCode, "TEST")
+  assert.doesNotMatch(JSON.stringify(login.body), /POLL-SECRET/)
   assert.equal(auth.busy, true)
   await assert.rejects(request(auth, "POST", "/admin/auth/login"), (err) => err.status === 409)
   assert.equal(calls.filter((c) => c.path.endsWith("/callback")).length, 1)
@@ -44,7 +46,7 @@ test("account changes cannot interrupt active inference", async () => {
 test("failed callback is sanitized and requires runtime recovery", async () => {
   const auth = createAccountAuth({ kilo: { call: async (method, path) => {
     if (path === "/provider/auth") return methods
-    if (path.endsWith("/authorize")) return { url: "https://auth.openai.com/codex/device", method: "auto", instructions: "code" }
+    if (path.endsWith("/authorize")) return { url: "https://app.kilo.ai/device-auth?code=TEST", method: "auto", instructions: "code" }
     throw new Error("secret upstream data")
   } } })
   await request(auth, "POST", "/admin/auth/login")
@@ -59,4 +61,11 @@ test("non-device auth methods are rejected before starting authorization", async
   const auth = createAccountAuth({ kilo: { call: async () => methods } })
   for (const method of [0, 2, -1, "1"]) await assert.rejects(request(auth, "POST", "/admin/auth/login", { method }), (err) => err.status === 400)
   assert.equal(auth.busy, false)
+})
+
+test("authorization URLs outside kilo.ai are refused", async () => {
+  for (const url of ["https://auth.openai.com/codex/device", "https://kilo.ai.evil.example/x", "http://app.kilo.ai/x"]) {
+    const auth = createAccountAuth({ kilo: { call: async (method, path) => path === "/provider/auth" ? methods : { url, method: "auto", instructions: "code" } } })
+    await assert.rejects(request(auth, "POST", "/admin/auth/login"), (err) => err.status === 502)
+  }
 })

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { RequestError, sendJSON, sendError } from "./openai.mjs"
-import { normalizeAccountImport, parseProxyImport } from "./imports.mjs"
+import { normalizeAccountImport, parseProxyImport, kiloIdentity } from "./imports.mjs"
 
 const failure = (status, code, message) => Object.assign(new RequestError(message), { status, code })
 const identityHash = (id) => createHash("sha256").update(id).digest("hex")
@@ -9,7 +9,10 @@ const object = (body) => {
   return body
 }
 
-export function createControlPlane({ store, runtimes, quota, config, defaultProxy, getModels, settingsManager }) {
+// `hidden` lists accounts that are not real managed accounts for this deployment
+// (the shared runtime without Kilo credentials): invisible and never scheduled.
+export function createControlPlane({ store, runtimes, quota, config, defaultProxy, getModels, settingsManager, hidden = new Set() }) {
+  const visible = () => store.listAccounts().filter((account) => !hidden.has(account.id))
   const locks = new Set()
   const live = new Map()
   const lastUsed = new Map()
@@ -42,17 +45,29 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     if (requestedId !== undefined && (typeof requestedId !== "string" || requestedId.length > 100)) throw new RequestError("invalid requested account")
     if (turn.accountId && requestedId && turn.accountId !== requestedId) throw failure(409, "account_affinity_conflict", "continuation is pinned to its original account")
     const id = turn.accountId ?? requestedId
+    // A Kilo request that is not BYOK-eligible silently bills Kilo credits and
+    // there is no gateway flag to forbid that. Refuse accounts whose last check
+    // shows no ChatGPT link, or that cannot serve this model through it.
+    const byokReady = (account) => account.quota?.provider !== "kilo" || !account.quota.byok || (account.quota.byok.connected && account.quota.byok.models.includes(model))
     const available = (account) => account.enabled && ["ready", "imported", "legacy"].includes(account.authState) && !locks.has(account.id) && !(runtimes.busy(account.id) && !(runtimes.status(account.id).active > 0))
     if (id) {
+      if (hidden.has(id)) throw failure(404, "account_not_found", "account not found")
       const account = store.getAccount(id)
       if (!available(account)) throw failure(409, "account_unavailable", "the pinned account is disabled, busy or not authorized")
       if (!turn.quotaProbe && (account.quota?.allowed === false || account.quota?.limitReached === true)) throw failure(429, "account_rate_limited", "the pinned account is quota limited; refresh its quota before retrying")
+      if (!byokReady(account)) throw failure(409, "byok_unavailable", "该账号未绑定 ChatGPT BYOK，或该模型不能经 BYOK 提供；为避免消耗 Kilo 余额已拒绝")
       return { ...turn, accountId: account.id }
     }
-    const accounts = store.listAccounts().filter((account) => available(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
+    const accounts = visible().filter((account) => available(account) && byokReady(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
     accounts.sort((a, b) => (live.get(a.id) ?? 0) - (live.get(b.id) ?? 0) || (lastUsed.get(a.id) ?? 0) - (lastUsed.get(b.id) ?? 0))
     if (!accounts.length) throw failure(503, "no_available_account", "no enabled authorized account is available")
     return { ...turn, accountId: accounts[0].id }
+  }
+
+  async function refreshQuota(id) {
+    const snapshot = await quota.query(await authOptions(store.getAccount(id)))
+    store.updateAccount(id, { quota: snapshot, quotaCheckedAt: new Date().toISOString(), plan: "kilo", ...(snapshot.email ? { email: snapshot.email } : {}), ...(snapshot.authInvalid ? { lastError: "kilo_token_invalid" } : {}) })
+    return snapshot
   }
 
   async function* runTurn(input, options = {}) {
@@ -91,14 +106,17 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
   async function handle(req, res, url, readJSON) {
     const path = url.pathname.replace(/\/$/, ""), method = req.method
     const root = "/admin/control"
-    if (method === "GET" && path === `${root}/overview`) return sendJSON(res, 200, store.overview())
+    if (method === "GET" && path === `${root}/overview`) {
+      const accounts = visible()
+      return sendJSON(res, 200, { ...store.overview(), accountCount: accounts.length, enabledAccountCount: accounts.filter((a) => a.enabled).length })
+    }
     if (method === "GET" && path === `${root}/models`) {
       const catalog = getModels ? await getModels() : [{ id: config.model, name: config.model }]
       const models = catalog.filter((model) => typeof model.id === "string").map((model) => ({ id: model.id, name: typeof model.name === "string" ? model.name : model.id, enabled: !Array.isArray(config.allowedModels) || config.allowedModels.includes(model.id), available: true }))
       for (const id of config.allowedModels ?? []) if (!models.some((model) => model.id === id)) models.push({ id, name: id, enabled: true, available: false })
       return sendJSON(res, 200, { defaultModel: config.model, selectionConfigured: Array.isArray(config.allowedModels), models })
     }
-    if (method === "GET" && path === `${root}/accounts`) return sendJSON(res, 200, { accounts: store.listAccounts().map(accountView) })
+    if (method === "GET" && path === `${root}/accounts`) return sendJSON(res, 200, { accounts: visible().map(accountView) })
     if (method === "GET" && path === `${root}/proxies`) return sendJSON(res, 200, { proxies: store.listProxies() })
     if (method === "GET" && path === `${root}/usage`) return sendJSON(res, 200, { usage: store.listUsage() })
     if (method === "GET" && path === `${root}/audit`) return sendJSON(res, 200, { audit: store.listAudit() })
@@ -115,7 +133,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     }
     if (method === "GET" && path === `${root}/settings`) {
       const values = settingsManager?.read() ?? { defaultModel: config.model, maxConcurrent: config.maxConcurrent, timeoutMs: config.timeoutMs, autoCompactionThreshold: config.thresholdTokens, retainMessages: config.retainMessages, maxRunningRuntimes: config.maxRunningRuntimes ?? 8, accountImportLimit: config.accountImportLimit ?? 500 }
-      return sendJSON(res, 200, { baseURL: `http://127.0.0.1:${config.port}/v1`, ...values, limits: { maxRunningRuntimes: values.maxRunningRuntimes, accountImport: values.accountImportLimit }, legacyAvailable: store.listAccounts().some((a) => a.authState === "legacy"), editable: Boolean(settingsManager), persistence: ".env", concurrencyScope: "gateway_all_accounts", apiKeyConfigured: Boolean(config.apiKey), apiKeyMasked: config.apiKey ? config.apiKey.length >= 12 ? `${config.apiKey.slice(0, 6)}...${config.apiKey.slice(-4)}` : "********" : null })
+      return sendJSON(res, 200, { baseURL: `http://127.0.0.1:${config.port}/v1`, ...values, limits: { maxRunningRuntimes: values.maxRunningRuntimes, accountImport: values.accountImportLimit }, legacyAvailable: visible().some((a) => a.authState === "legacy"), editable: Boolean(settingsManager), persistence: ".env", concurrencyScope: "gateway_all_accounts", apiKeyConfigured: Boolean(config.apiKey), apiKeyMasked: config.apiKey ? config.apiKey.length >= 12 ? `${config.apiKey.slice(0, 6)}...${config.apiKey.slice(-4)}` : "********" : null })
     }
     if (method === "GET" && path === `${root}/api-key`) {
       if (!config.apiKey) throw failure(503, "api_key_unavailable", "API Key 未配置")
@@ -145,7 +163,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       if (rows.length > (config.accountImportLimit ?? 500)) throw new RequestError("account import exceeds the configured batch limit")
       for (const row of rows) {
         if (row.error) { errors.push({ index: row.index, message: row.error }); continue }
-        const hash = identityHash(row.auth.accountId)
+        const hash = identityHash(row.identity ?? row.auth.key ?? row.auth.access)
         if (known.has(hash)) { errors.push({ index: row.index, message: "account identity already exists" }); continue }
         const account = store.createAccount({ name: row.name, email: row.email || null, plan: row.plan, proxyId: body.proxyId || null, authState: "imported", identityHash: hash })
         try { store.setAccountAuth(account.id, row.auth) }
@@ -153,6 +171,8 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
         known.add(hash); imported.push(accountView(account))
         store.audit({ accountId: account.id, action: "account.import", status: "completed" })
       }
+      // Check BYOK state in the background so new accounts are not scheduled blind.
+      for (const account of imported) refreshQuota(account.id).catch(() => {})
       return sendJSON(res, 200, { imported, errors })
     }
     if (method === "POST" && path === `${root}/proxies/import`) {
@@ -182,6 +202,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     const match = path.match(/^\/admin\/control\/accounts\/([\w-]+)(?:\/(login|quota|credits|reset|start|stop|verify))?$/)
     if (!match) return sendError(res, { status: 404, code: "not_found", message: "not found" })
     const [, id, action] = match
+    if (hidden.has(id)) return sendError(res, { status: 404, code: "account_not_found", message: "account not found" })
     const account = store.getAccount(id)
     if (method === "PATCH" && !action) {
       const body = object(await readJSON(req))
@@ -220,8 +241,11 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       if (output.body.status === "completed") {
         const credentials = await runtimes.readAuth(id)
         const patch = { authState: "ready", lastError: null }
-        if (credentials?.accountId) patch.identityHash = identityHash(credentials.accountId)
+        const identity = kiloIdentity(credentials)
+        if (identity) patch.identityHash = identityHash(identity)
         store.updateAccount(id, patch)
+        // Populate BYOK status right away so scheduling knows whether this account is usable.
+        if (!store.getAccount(id).quotaCheckedAt) refreshQuota(id).catch(() => {})
       }
       return sendJSON(res, output.status, output.body)
       } finally { if (method === "POST") locks.delete(id) }
@@ -272,7 +296,8 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
         error = { code: "upstream_stream_interrupted", message: "verification ended without a terminal generation event" }; httpStatus = 502
       }
       const verified = !error && finishReason === "stop"
-      if (verified) store.updateAccount(id, { quota: null, quotaCheckedAt: null, lastError: null })
+      // A real success clears a stale rate-limit marker but keeps the BYOK snapshot.
+      if (verified) { const current = store.getAccount(id).quota; store.updateAccount(id, { lastError: null, quota: current ? { ...current, allowed: null, limitReached: null } : null }) }
       const count = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null
       const inputTokens = count(tokens?.input), outputTokens = count(tokens?.output)
       if (res.destroyed) return
@@ -280,10 +305,9 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     }
     if (method === "POST" && action === "quota") {
       if (locks.has(id)) throw failure(409, "account_busy", "account mutation is active")
-      const snapshot = await quota.query(await authOptions(account))
-      store.updateAccount(id, { quota: snapshot, quotaCheckedAt: new Date().toISOString(), ...(snapshot.plan ? { plan: snapshot.plan } : {}) })
-      return sendJSON(res, 200, { quota: snapshot })
+      return sendJSON(res, 200, { quota: await refreshQuota(id) })
     }
+    if (["credits", "reset"].includes(action)) throw failure(410, "unsupported_for_kilo", "Kilo 账号不支持 ChatGPT Credits 开关或重置卡操作")
     if ((method === "PATCH" && action === "credits") || (method === "POST" && action === "reset")) {
       const body = object(await readJSON(req))
       if (body.confirm !== true || typeof body.requestId !== "string" || !/^[a-zA-Z0-9_-]{16,100}$/.test(body.requestId)) throw new RequestError("operation requires confirm=true and a unique requestId")

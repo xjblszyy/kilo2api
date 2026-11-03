@@ -263,7 +263,7 @@ MCP `tools/call` 保持打开，直到客户端下一次请求携带结果再返
 
 ### 待 PoC 验证
 
-PoC 结果（`poc/`，Kilo 7.8.18，gpt-6.1-terra，2026-10-28）：
+PoC 结果（仓库根目录，Kilo 7.8.18，gpt-6.1-terra，2026-10-28）：
 
 - [x] 手工构造的 MessageV2 info 能通过 `toModelMessages`，历史中的 tool call/result 被模型正确使用。
 - [x] tools/call 挂起到 turn 结束再中止 session，不产生额外 LLM 调用。

@@ -14,7 +14,7 @@ function fixture(t, overrides = {}) {
     ...overrides.runtimes,
   }
   const quota = { query: async () => ({ primary: { usedPercent: 20 }, errors: [], checkedAt: Date.now() }), testProxy: async () => ({ ok: true }), setCredits: async () => ({ status: "confirmed" }), reset: async () => ({ status: "confirmed", windowsReset: 1 }), ...overrides.quota }
-  const plane = createControlPlane({ store, runtimes, quota, config: { model: "test", port: 8790, maxConcurrent: 4, thresholdTokens: 0, apiKey: "public-key-example-sensitive", ...overrides.config }, getModels: overrides.getModels, settingsManager: overrides.settingsManager })
+  const plane = createControlPlane({ store, runtimes, quota, config: { model: "test", port: 8790, maxConcurrent: 4, thresholdTokens: 0, apiKey: "public-key-example-sensitive", ...overrides.config }, getModels: overrides.getModels, settingsManager: overrides.settingsManager, hidden: overrides.hidden })
   async function request(method, path, body = {}) {
     const res = { writeHead(status) { this.status = status }, end(value) { this.body = JSON.parse(value) } }
     await plane.handle({ method }, res, new URL(path, "http://localhost"), async () => body)
@@ -23,16 +23,16 @@ function fixture(t, overrides = {}) {
   return { plane, store, request }
 }
 
-test("imports credentials, deduplicates identity and never returns tokens", async (t) => {
+const jwt = (claims) => `h.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.SIGNATURE`
+test("imports Kilo keys, deduplicates by Kilo user and never returns tokens", async (t) => {
   const { request, store } = fixture(t)
-  const row = { access_token: "SECRET", refresh_token: "PRIVATE", account_id: "workspace" }
-  const first = await request("POST", "/admin/control/accounts/import", { data: [row, row] })
+  const key = jwt({ kiloUserId: "user-1" }), other = jwt({ kiloUserId: "user-1", nonce: 2 })
+  const first = await request("POST", "/admin/control/accounts/import", { data: [key, { key: other }] })
   assert.equal(first.status, 200)
   assert.equal(first.body.imported.length, 1)
-  assert.equal(first.body.errors.length, 1)
-  assert.doesNotMatch(JSON.stringify(first.body), /SECRET|PRIVATE/)
-  assert.equal(store.listAccounts().length, 1)
-  assert.equal(store.getAccountAuth(first.body.imported[0].id).access, "SECRET")
+  assert.equal(first.body.errors[0].message, "account identity already exists")
+  assert.doesNotMatch(JSON.stringify(first.body), /SIGNATURE/)
+  assert.deepEqual(store.getAccountAuth(first.body.imported[0].id), { type: "api", key })
 })
 
 test("proxy import deduplicates, masks secrets and prevents deleting a bound proxy", async (t) => {
@@ -44,24 +44,32 @@ test("proxy import deduplicates, masks secrets and prevents deleting a bound pro
   await assert.rejects(request("DELETE", `/admin/control/proxies/${proxyId}`), (err) => err.status === 409)
 })
 
-test("quota persists real snapshot without treating errors as zero", async (t) => {
-  const { request, store } = fixture(t)
+test("quota persists the Kilo snapshot and account email", async (t) => {
+  const { request, store } = fixture(t, { quota: { query: async () => ({ provider: "kilo", email: "me@example.com", balance: 0, byok: { connected: true, models: ["test"] }, errors: [], checkedAt: Date.now() }) } })
   const account = store.createAccount({ name: "account" })
   const result = await request("POST", `/admin/control/accounts/${account.id}/quota`)
-  assert.equal(result.body.quota.primary.usedPercent, 20)
-  assert.equal(store.getAccount(account.id).quota.primary.usedPercent, 20)
+  assert.deepEqual(result.body.quota.byok, { connected: true, models: ["test"] })
+  assert.equal(store.getAccount(account.id).email, "me@example.com")
 })
 
-test("reset requires explicit confirmation and is persistently idempotent", async (t) => {
-  let resets = 0
-  const { request, store } = fixture(t, { quota: { reset: async () => { resets++; return { status: "confirmed", windowsReset: 1 } } } })
+test("ChatGPT credits and reset-card operations are retired for Kilo accounts", async (t) => {
+  const { request, store } = fixture(t, { quota: { reset: () => assert.fail("must not dispatch"), setCredits: () => assert.fail("must not dispatch") } })
   const account = store.createAccount({ name: "account" })
-  const path = `/admin/control/accounts/${account.id}/reset`
-  await assert.rejects(request("POST", path), (err) => err.status === 400)
-  const body = { confirm: true, requestId: "test-request-12345678" }
-  await request("POST", path, body)
-  await request("POST", path, body)
-  assert.equal(resets, 1)
+  await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/reset`, { confirm: true, requestId: "test-request-12345678" }), (err) => err.status === 410)
+  await assert.rejects(request("PATCH", `/admin/control/accounts/${account.id}/credits`, { confirm: true, enabled: true, requestId: "test-request-12345678" }), (err) => err.status === 410)
+})
+
+test("scheduling skips accounts without a ChatGPT BYOK link for the model", async (t) => {
+  const { plane, store } = fixture(t)
+  const kilo = (byok) => ({ provider: "kilo", byok, errors: [] })
+  const none = store.createAccount({ name: "none", authState: "ready" }); store.updateAccount(none.id, { quota: kilo({ connected: false, models: [] }) })
+  const other = store.createAccount({ name: "other", authState: "ready" }); store.updateAccount(other.id, { quota: kilo({ connected: true, models: ["gpt-x"] }) })
+  const good = store.createAccount({ name: "good", authState: "ready" }); store.updateAccount(good.id, { quota: kilo({ connected: true, models: ["test"] }) })
+  for (let i = 0; i < 3; i++) assert.equal(plane.selectAccount({ model: "test" }).accountId, good.id)
+  assert.throws(() => plane.selectAccount({ model: "test" }, none.id), (err) => err.code === "byok_unavailable")
+  assert.throws(() => plane.selectAccount({ model: "test" }, other.id), (err) => err.code === "byok_unavailable")
+  const unknown = store.createAccount({ name: "unchecked", authState: "ready" })
+  assert.equal(plane.selectAccount({ model: "test" }, unknown.id).accountId, unknown.id)
 })
 
 test("routing pins account continuations and records usage", async (t) => {
@@ -113,21 +121,7 @@ test("confirmed verification bypasses stale cached quota but normal generation d
   assert.throws(() => plane.selectAccount({ accountId: account.id }), (err) => err.status === 429)
   const verified = await request("POST", `/admin/control/accounts/${account.id}/verify`, { confirm: true })
   assert.equal(verified.body.verified, true)
-  assert.equal(store.getAccount(account.id).quota, null)
-})
-
-test("unknown asset mutation blocks fresh IDs until explicitly acknowledged", async (t) => {
-  let resets = 0
-  const { request, store } = fixture(t, { quota: { reset: async () => { resets++; return { status: "unknown", dispatched: true } } } })
-  const account = store.createAccount({ name: "account" })
-  const path = `/admin/control/accounts/${account.id}/reset`
-  const firstId = "first-request-12345678"
-  await request("POST", path, { confirm: true, requestId: firstId })
-  await assert.rejects(request("POST", path, { confirm: true, requestId: "second-request-12345678" }), (err) => err.status === 409)
-  assert.equal(resets, 1)
-  await request("POST", `/admin/control/actions/${firstId}/acknowledge`, { confirm: true })
-  await request("POST", path, { confirm: true, requestId: "third-request-12345678" })
-  assert.equal(resets, 2)
+  assert.deepEqual(store.getAccount(account.id).quota, { allowed: null, limitReached: null })
 })
 
 test("verification model catalog exposes model IDs without provider secrets", async (t) => {
@@ -264,4 +258,18 @@ test("an explicitly empty global model list disables every model", async (t) => 
   const { plane, store } = fixture(t, { config: { allowedModels: [] } })
   store.createAccount({ name: "one", authState: "ready" })
   assert.throws(() => plane.selectAccount({ model: "test" }), (err) => err.code === "model_not_allowed")
+})
+
+test("hidden accounts are invisible, unaddressable and never scheduled", async (t) => {
+  const hidden = new Set()
+  const { plane, request, store } = fixture(t, { hidden })
+  const shared = store.createAccount({ name: "shared", authState: "legacy" })
+  const real = store.createAccount({ name: "real", authState: "ready" })
+  hidden.add(shared.id)
+  const list = await request("GET", "/admin/control/accounts")
+  assert.deepEqual(list.body.accounts.map((a) => a.id), [real.id])
+  assert.equal((await request("GET", "/admin/control/overview")).body.accountCount, 1)
+  assert.equal((await request("GET", `/admin/control/accounts/${shared.id}`)).status, 404)
+  for (let i = 0; i < 3; i++) assert.equal(plane.selectAccount({ model: "test" }).accountId, real.id)
+  assert.throws(() => plane.selectAccount({ model: "test" }, shared.id), (err) => err.status === 404)
 })

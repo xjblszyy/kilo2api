@@ -8,7 +8,7 @@ import { createCompaction } from "./compaction.mjs"
 const config = { apiKey: "public-test-key", internalToken: "internal-test-key", adminKey: "admin-test-key", model: "test", maxBody: 4096, maxConcurrent: 2, timeoutMs: 2000 }
 async function fixture(t, options = {}) {
   const calls = []
-  const kilo = { call: async (method, path, body) => { calls.push({ method, path, body }); return path === "/provider" ? { connected: ["openai"], all: [{ id: "openai", models: { test: { id: "test" } } }] } : { healthy: true } } }
+  const kilo = { call: async (method, path, body) => { calls.push({ method, path, body }); return path === "/provider" ? { connected: ["kilo"], all: [{ id: "kilo", models: { "openai/test": { id: "openai/test" }, "anthropic/claude-x": { id: "anthropic/claude-x" } } }] } : { healthy: true } } }
   const turns = []
   const bridge = { async *runTurn(turn) { turns.push(turn); yield { type: "text", delta: "hello" }; yield { type: "done", finish: "stop" } } }
   const compaction = { open: () => ({ summary: "saved" }), prepare: async (turn) => turn, compact: async (turn) => { turns.push(turn); return { object: "response.compaction", output: [{ type: "compaction", encrypted_content: "sealed" }] } } }

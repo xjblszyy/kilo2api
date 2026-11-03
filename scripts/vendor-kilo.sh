@@ -18,5 +18,10 @@ trap 'rm -rf "$TMP"' EXIT
 rm -rf "$ROOT/runtime/vendor"
 mkdir -p "$ROOT/runtime/vendor"
 cp -R "$TMP/package/bin" "$ROOT/runtime/vendor/kilo"
-cp /etc/ssl/cert.pem "$ROOT/runtime/vendor/ca-certificates.crt"
+# CA bundle location differs by host OS (macOS vs Debian/Ubuntu vs RHEL).
+for CA in /etc/ssl/cert.pem /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+  [ -f "$CA" ] && break
+done
+[ -f "$CA" ] || { echo "no CA bundle found on host" >&2; exit 1; }
+cp -L "$CA" "$ROOT/runtime/vendor/ca-certificates.crt"
 echo "vendored $PKG@$VERSION"

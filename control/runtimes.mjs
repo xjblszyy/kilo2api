@@ -7,6 +7,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import { createKilo as defaultKilo } from "./kilo.mjs"
 import { createBridge as defaultBridge } from "./bridge.mjs"
 import { createAccountAuth as defaultAccountAuth } from "./auth.mjs"
+import { PROVIDER } from "./provider.mjs"
 
 const defaultExecFile = promisify(execFileCallback)
 const defaultProxyServer = async (options) => {
@@ -30,13 +31,15 @@ function bounded(operation, signal) {
   }).finally(() => signal.removeEventListener("abort", abort))
 }
 
-function oauth(value) {
-  return value?.type === "oauth" && typeof value.access === "string" &&
-    typeof value.refresh === "string" && (value.access.length > 0 || value.refresh.length > 0) && Number.isFinite(value.expires)
+// Kilo account credentials in the runtime's auth.json under "kilo": either the
+// device-flow oauth record (access = long-lived Kilo token) or an imported API key.
+function credential(value) {
+  if (value?.type === "api") return typeof value.key === "string" && value.key.length > 0
+  return value?.type === "oauth" && typeof value.access === "string" && value.access.length > 0
 }
 
 export function createRuntimeManager({
-  store, dataDir, image = "kilo2api-runtime:poc", controlURL, internalToken, contexts, mcp, timeoutMs = 300_000,
+  store, dataDir, image = "kilo2api-runtime:latest", controlURL, internalToken, contexts, mcp, timeoutMs = 300_000,
   execFile = defaultExecFile, createKilo = defaultKilo, createBridge = defaultBridge,
   createAccountAuth = defaultAccountAuth, commandTimeoutMs = 30_000, cleanupTimeoutMs = 5000, pollMs = 100,
   createProxyServer = defaultProxyServer, defaultProxy,
@@ -78,26 +81,26 @@ export function createRuntimeManager({
       try { await access(e.marker); provisioned = true } catch (err) { if (err.code !== "ENOENT") throw err }
       if (provisioned) throw new Error("runtime auth file missing after provisioning")
       const auth = store.getAccountAuth(e.id)
-      if (auth != null && !oauth(auth)) throw new Error("invalid pending runtime auth")
+      if (auth != null && !credential(auth)) throw new Error("invalid pending runtime auth")
       // Exclusive creation is essential: Kilo owns this file after the initial seed.
       let file
       try {
         file = await open(path, "wx", 0o600)
-        await file.writeFile(JSON.stringify(auth ? { openai: auth } : {}))
+        await file.writeFile(JSON.stringify(auth ? { [PROVIDER]: auth } : {}))
         await file.sync()
       } catch (err) {
         if (err.code !== "EEXIST") throw err
       } finally { await file?.close() }
     }
     await chmod(path, 0o600)
-    const auth = JSON.parse(await readFile(path, "utf8")).openai
+    const auth = JSON.parse(await readFile(path, "utf8"))[PROVIDER]
     // Keep the tombstone outside the data mount so deleting a provisioned
     // account directory cannot silently turn stale pending auth into a new seed.
     const marker = await open(e.marker, "a", 0o600)
     await marker.close()
     e.provisioned = true
     store.setAccountAuth(e.id, null)
-    if (oauth(auth)) store.updateAccount(e.id, { authState: "ready" })
+    if (credential(auth)) store.updateAccount(e.id, { authState: "ready" })
   }
 
   async function cleanup(e) {
@@ -193,7 +196,7 @@ export function createRuntimeManager({
           const combined = options.signal ? AbortSignal.any([signal, options.signal]) : signal
           const result = await bounded(() => kilo.call(method, path, body, { ...options, signal: combined }), combined)
           if (stale()) throw conflict()
-          if (method === "POST" && path === "/provider/openai/oauth/callback" && result === true) await readAuth(e.id, { signal: combined })
+          if (method === "POST" && path === `/provider/${PROVIDER}/oauth/callback` && result === true) await readAuth(e.id, { signal: combined })
           return result
         } },
         isBusy: () => stale() || e.active > 0,
@@ -248,8 +251,8 @@ export function createRuntimeManager({
   async function readAuth(id, { signal } = {}) {
     const e = entry(id)
     try {
-      const auth = JSON.parse(await readFile(join(e.dir, "auth.json"), "utf8")).openai
-      if (!oauth(auth)) return null
+      const auth = JSON.parse(await readFile(join(e.dir, "auth.json"), "utf8"))[PROVIDER]
+      if (!credential(auth)) return null
       await chmod(join(e.dir, "auth.json"), 0o600)
       signal?.throwIfAborted()
       store.updateAccount(id, { authState: "ready" })

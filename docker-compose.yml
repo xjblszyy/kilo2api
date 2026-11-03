@@ -1,7 +1,9 @@
+# Fixed project name so the runtime container keeps its name regardless of checkout dir.
+name: kilo2api
 services:
   kilo-runtime:
     build: ./runtime
-    image: kilo2api-runtime:poc
+    image: kilo2api-runtime:latest
     container_name: kilo2api-runtime
     environment:
       KILO_SERVER_USERNAME: kilo

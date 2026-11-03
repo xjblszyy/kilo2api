@@ -166,7 +166,7 @@ async function api(path, { method = "GET", body, signal, auth = key } = {}) {
   return data;
 }
 function login(message = "") {
-  app.innerHTML = `<div class="login"><aside class="login-aside"><div class="brand"><div class="brand-mark">${icon("relay")}</div><div><div class="brand-name">RELAY</div><div class="brand-sub">Kilo control</div></div></div><div class="login-copy"><div class="login-number">ONE WORKSPACE. EVERY ACCOUNT.</div><h1>连接有序。<br>调用自如。</h1><p>在一处管理 ChatGPT 账号、代理与运行状态。让每一次调用，都有迹可循。</p></div><div class="login-number">PRIVATE CONTROL PLANE / 管理控制台</div></aside><main id="main" class="login-main"><div class="login-form"><div class="eyebrow">WORKSPACE ACCESS</div><h2>登录控制台</h2><p>使用独立的管理密钥连接你的 Kilo 网关。</p><form id="login-form" class="form"><label>Admin Key<input name="key" type="password" required autocomplete="off" spellcheck="false" placeholder="输入管理密钥"></label><p class="inline-error" id="login-error" role="alert">${esc(message)}</p><button class="primary" type="submit">连接工作空间 ${icon("arrow")}</button></form><div class="login-foot">${icon("lock")} 密钥仅保存在当前标签页的 sessionStorage 中。<br>不会写入 URL 或本地长期存储。</div></div></main></div>`;
+  app.innerHTML = `<div class="login"><aside class="login-aside"><div class="brand"><div class="brand-mark">${icon("relay")}</div><div><div class="brand-name">RELAY</div><div class="brand-sub">Kilo control</div></div></div><div class="login-copy"><div class="login-number">ONE WORKSPACE. EVERY ACCOUNT.</div><h1>连接有序。<br>调用自如。</h1><p>在一处管理 Kilo 账号（ChatGPT BYOK）、代理与运行状态。让每一次调用，都有迹可循。</p></div><div class="login-number">PRIVATE CONTROL PLANE / 管理控制台</div></aside><main id="main" class="login-main"><div class="login-form"><div class="eyebrow">WORKSPACE ACCESS</div><h2>登录控制台</h2><p>使用独立的管理密钥连接你的 Kilo 网关。</p><form id="login-form" class="form"><label>Admin Key<input name="key" type="password" required autocomplete="off" spellcheck="false" placeholder="输入管理密钥"></label><p class="inline-error" id="login-error" role="alert">${esc(message)}</p><button class="primary" type="submit">连接工作空间 ${icon("arrow")}</button></form><div class="login-foot">${icon("lock")} 密钥仅保存在当前标签页的 sessionStorage 中。<br>不会写入 URL 或本地长期存储。</div></div></main></div>`;
   const keyHint = document.createElement("p");
   keyHint.className = "hint";
   keyHint.textContent = "管理密钥保存在服务器 control-data/admin-key 文件中。";
@@ -281,21 +281,23 @@ function until(value) {
   const days = Math.floor(seconds / 86400), hours = Math.floor(seconds / 3600) % 24, minutes = Math.floor(seconds / 60) % 60;
   return days ? `${days}天 ${hours}小时` : hours ? `${hours}小时 ${minutes}分` : minutes ? `${minutes}分 ${seconds % 60}秒` : `${seconds}秒`;
 }
+// Kilo accounts: inference is BYOK through the linked ChatGPT subscription; the
+// Kilo balance only matters because ineligible requests silently bill it.
+function byokState(q) {
+  if (!q || q.provider !== "kilo") return { label: "未检查", tone: "", hint: "点击“查询状态”检测 BYOK 绑定" };
+  if (q.authInvalid) return { label: "Key 无效", tone: "bad", hint: "Kilo token 无效或已撤销，请重新授权" };
+  if (!q.byok) return { label: "未知", tone: "", hint: "BYOK 状态查询失败，调度不受限制" };
+  return q.byok.connected
+    ? { label: "BYOK 已绑定", tone: "good", hint: `可用模型 ${q.byok.models.length} 个` }
+    : { label: "未绑定 BYOK", tone: "bad", hint: "请在 app.kilo.ai/byok 绑定 ChatGPT；未绑定前不参与调度" };
+}
 function quotaBalance(q) {
-  const count = Number.isSafeInteger(q?.resetCredits?.availableCount) ? `${q.resetCredits.availableCount} 次` : "未知";
-  const balance = q?.credits?.unlimited === true ? "不限额" : typeof q?.credits?.balance === "number" ? num(q.credits.balance) : "未知";
-  return `<div class="quota-balance"><strong>剩余重置：${esc(count)}</strong><span>剩余积分：${esc(balance)}</span></div><div class="quota-meta" title="${esc(date(q?.resetCredits?.expiresAt))}">重置权益到期：${esc(until(q?.resetCredits?.expiresAt))}</div>`;
+  const balance = typeof q?.balance === "number" ? `$${num(q.balance)}` : "未知";
+  return `<div class="quota-balance"><strong>Kilo 余额：${esc(balance)}</strong></div><div class="quota-meta">BYOK 请求不扣余额；不符合条件时会扣</div>`;
 }
 function quotaBars(q) {
-  return `<div class="quota">${["primary", "secondary"]
-    .map((name, i) => {
-      const window = q?.[name];
-      const value = window?.usedPercent;
-      const known = typeof value === "number" && Number.isFinite(value);
-      const width = known ? Math.min(100, Math.max(0, value)) : 0;
-      return `<div class="quota-line" title="${esc(`${i ? "次要" : "主要"}窗口；重置：${date(window?.resetAt)}；窗口秒数：${text(window?.windowSeconds)}`)}"><span>${i ? "次要" : "主要"}</span><div class="track" ${known ? `role="progressbar" aria-label="${i ? "次要" : "主要"}窗口已用额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${width}" aria-valuetext="${esc(value)}% 已用"` : 'aria-label="额度未知"'}><div class="${known ? `fill${width >= 85 ? " high" : ""}` : "unknown"}" ${known ? `style="width:${width}%"` : ""}></div></div><span class="numeric">${known ? `${Math.round(value)}%` : "未知"}</span></div>`;
-    })
-    .join("")}</div><div class="quota-meta" title="${esc(date(q?.primary?.resetAt))}">主窗口重置剩余：${esc(until(q?.primary?.resetAt))}</div><div class="quota-meta" title="${esc(date(q?.secondary?.resetAt))}">次窗口重置剩余：${esc(until(q?.secondary?.resetAt))}</div>`;
+  const s = byokState(q);
+  return `<div>${badge(s.label, s.tone)}</div><div class="quota-meta">${esc(s.hint)}</div>`;
 }
 function runtime(account) {
   const value = account.runtime?.state;
@@ -315,7 +317,7 @@ function accountRows(list) {
   return list
     .map(
       (a) =>
-        `<tr><td><div class="identity"><div class="account-icon">${icon("accounts")}</div><div><button class="link-button" data-action="detail" data-id="${esc(a.id)}"><strong>${esc(a.name || a.id)}</strong></button><small>${esc(a.email || "邮箱未提供")}</small></div></div></td><td>${badge(a.plan || a.quota?.plan)}<div class="quota-meta">${a.enabled === true ? "已启用" : a.enabled === false ? "已禁用" : "启用状态未知"}</div></td><td>${runtime(a)}</td><td>${quotaBars(a.quota)}<div class="quota-meta">更新 ${esc(date(a.quotaCheckedAt || a.quota?.checkedAt))}</div></td><td>${quotaBalance(a.quota)}</td><td>${esc(a.proxyId ? proxies()?.find((p) => p.id === a.proxyId)?.name || a.proxyId : "直连")}</td><td><div class="actions">${button("查询额度", "quota-inline", a.id, "small")}${button("管理", "detail", a.id, "small")}</div></td></tr>`,
+        `<tr><td><div class="identity"><div class="account-icon">${icon("accounts")}</div><div><button class="link-button" data-action="detail" data-id="${esc(a.id)}"><strong>${esc(a.name || a.id)}</strong></button><small>${esc(a.email || "邮箱未提供")}</small></div></div></td><td>${badge(a.quota?.email || a.email ? "Kilo" : "Kilo · 未查询")}<div class="quota-meta">${a.enabled === true ? "已启用" : a.enabled === false ? "已禁用" : "启用状态未知"}</div></td><td>${runtime(a)}</td><td>${quotaBars(a.quota)}<div class="quota-meta">更新 ${esc(date(a.quotaCheckedAt || a.quota?.checkedAt))}</div></td><td>${quotaBalance(a.quota)}</td><td>${esc(a.proxyId ? proxies()?.find((p) => p.id === a.proxyId)?.name || a.proxyId : "直连")}</td><td><div class="actions">${button("查询状态", "quota-inline", a.id, "small")}${button("管理", "detail", a.id, "small")}</div></td></tr>`,
     )
     .join("");
 }
@@ -336,14 +338,14 @@ function accountSection(list, compact = false) {
     compact ? "账号运行状态" : "全部账号",
     filtered.length
       ? table(
-          ["账号", "订阅 / 调度", "运行状态", "额度已用 / 重置时间", "重置权益 / 积分", "代理", "操作"],
+          ["账号", "类型 / 调度", "运行状态", "ChatGPT BYOK", "Kilo 余额", "代理", "操作"],
           accountRows(filtered),
         )
       : empty(
           list.length ? "没有匹配的账号" : "连接你的第一个账号",
           list.length
             ? "尝试其他名称、邮箱或账号 ID。"
-            : "通过设备授权连接，或导入已有的授权 JSON。",
+            : "通过 Kilo 设备授权连接，或导入 Kilo API Key。",
           list.length
             ? ""
             : button("添加账号", "create", "", "primary small", "plus"),
@@ -418,7 +420,7 @@ function settingsView() {
   const numberField = (name, label, min, max) => `<label>${esc(label)}<input type="number" name="${name}" value="${esc(settings[name] ?? "")}" min="${min}" max="${max}" step="1" required></label>`;
   const editor = settings.editable ? `<form id="settings-form" class="description form"><div class="note">默认读取环境配置。保存后仅回写 .env 中对应的运行参数，并立即用于新请求；已有请求不中断。密钥和账号凭据不在此处修改。</div><label>默认模型<input name="defaultModel" value="${esc(settings.defaultModel || "")}" maxlength="200" required autocomplete="off"></label><div class="settings-grid">${numberField("maxConcurrent", "全局最大并发请求数", 1, 256)}${numberField("timeoutMs", "请求超时（毫秒）", 1000, 1800000)}${numberField("autoCompactionThreshold", "网关自动摘要阈值（0 关闭）", 0, 2000000)}${numberField("retainMessages", "压缩后保留消息数", 1, 1000)}${numberField("maxRunningRuntimes", "最多运行账号容器数", 1, 64)}${numberField("accountImportLimit", "单次账号导入上限", 1, 500)}</div><div class="note"><strong>并发范围：所有账号共享</strong><p>对外对话、压缩摘要和管理页模型验证共同受限，不是每个账号各有一份；额度查询不计入模型并发。</p><strong>这是网关摘要策略，不是 Kilo 原生压缩参数</strong><p>0 表示关闭网关自动摘要，显式 compact 接口仍可使用。阈值采用序列化 UTF-8 字节加固定开销的保守估算，不是精确 tokenizer。</p><p>当前桥接按请求建立隔离会话，外部完整历史由插件注入，Kilo 原生自动压缩与 prune 均关闭，避免双重摘要或额外续写。长历史未主动压缩时仍可能达到上游上下文上限。</p></div><p class="hint">降低并发或容器上限不会终止已运行任务。默认模型必须属于“模型列表”中已启用的模型。</p><p id="settings-error" class="inline-error" role="alert"></p><button type="submit" class="primary">保存并应用</button>${state.settingsSavedAt ? `<p class="hint" role="status">已回写 .env · ${esc(date(state.settingsSavedAt))}</p>` : ""}</form>` : '<div class="description hint">当前服务端尚未提供设置写入能力。</div>';
   const keyDisplay = `<div class="kv"><dt>业务 API Key</dt><dd><code id="business-api-key" class="api-key-value">${esc(settings.apiKeyMasked || "未配置")}</code><div class="actions">${button("显示", "reveal-api-key", "", "small")}${button("复制", "copy-api-key", "", "small")}</div></dd></div>`;
-  return `<div class="split"><div>${section("客户端接入", `<div class="description"><p>在支持 OpenAI 协议的客户端中填入下方 Base URL，选择默认模型，并使用业务 API Key。</p><dl>${kv("Base URL", settings.baseURL)}${kv("默认模型", settings.defaultModel)}${keyDisplay}${kv("API Key 来源", "poc/.env → KILO2API_API_KEY")}</dl><p class="hint">默认掩码回显，显示或复制需管理权限并记录审计；完整密钥不写入浏览器存储。此页面不更改监听端口或密钥。</p></div>`)}${section("请求示例", `<div class="description"><pre class="mono">${esc(`POST ${settings.baseURL || "<Base URL>"}/chat/completions\nAuthorization: Bearer <KILO2API_API_KEY>\nContent-Type: application/json\n\n${JSON.stringify({ model: settings.defaultModel || "<defaultModel>", messages: [{ role: "user", content: "你好" }] }, null, 2)}`)}</pre></div>`)}</div><div>${section("运行配置", editor)}</div></div>`;
+  return `<div class="split"><div>${section("客户端接入", `<div class="description"><p>在支持 OpenAI 协议的客户端中填入下方 Base URL，选择默认模型，并使用业务 API Key。</p><dl>${kv("Base URL", settings.baseURL)}${kv("默认模型", settings.defaultModel)}${keyDisplay}${kv("API Key 来源", ".env → KILO2API_API_KEY")}</dl><p class="hint">默认掩码回显，显示或复制需管理权限并记录审计；完整密钥不写入浏览器存储。此页面不更改监听端口或密钥。</p></div>`)}${section("请求示例", `<div class="description"><pre class="mono">${esc(`POST ${settings.baseURL || "<Base URL>"}/chat/completions\nAuthorization: Bearer <KILO2API_API_KEY>\nContent-Type: application/json\n\n${JSON.stringify({ model: settings.defaultModel || "<defaultModel>", messages: [{ role: "user", content: "你好" }] }, null, 2)}`)}</pre></div>`)}</div><div>${section("运行配置", editor)}</div></div>`;
 }
 function modelsView() {
   const catalog = state.data.models;
@@ -474,7 +476,7 @@ function render() {
   };
   const extra =
     state.view === "accounts"
-      ? button("导入授权", "account-import", "", "", "upload") +
+      ? button("导入 Kilo Key", "account-import", "", "", "upload") +
         button("添加账号", "create", "", "primary", "plus")
       : state.view === "proxies"
         ? button("导入代理", "proxy-import", "", "primary", "plus")
@@ -540,6 +542,27 @@ async function mutate(path, body = {}, method = "POST") {
   await load();
   return result;
 }
+const VERIFY_PRESETS = [
+  { label: "鹈鹕测试", prompt: "创建一个 HTML，内容是 SVG 绘制一个鹈鹕骑自行车的 2D 动画，你不需要任何测试", hint: "生成完整 HTML 可能耗时较长；受“请求超时”设置限制，返回后将自动渲染预览。" },
+  { label: "糖果测试", prompt: `袋子里有三种口味的糖——苹果、桃子、西瓜。每种口味又有两种形状，圆形和五角星。摸糖的时候，形状靠手感就能分辨。
+
+不同口味和形状的数量如下。
+
+        苹果    桃子    西瓜
+圆形      7      9      8
+五角星    7      6      4
+
+问题是：最少取多少颗，能保证手里同时有一组「圆形苹果 + 五角星桃子」或者「五角星苹果 + 圆形桃子」？` },
+  { label: "hi 测试", prompt: "hi" },
+];
+// Pull a renderable HTML document out of model output: prefer a fenced ```html/```svg block, else a bare document/svg.
+function extractHTML(text) {
+  if (typeof text !== "string" || !text) return "";
+  const fenced = [...text.matchAll(/```(html|svg|xml)?[^\n]*\n([\s\S]*?)```/gi)].map((m) => m[2]).find((code) => /<(!doctype html|html|svg|body)[\s>]/i.test(code));
+  if (fenced) return fenced.trim();
+  const bare = text.match(/<!doctype html[\s\S]*<\/html>|<html[\s>][\s\S]*<\/html>|<svg[\s>][\s\S]*<\/svg>/i);
+  return bare ? bare[0] : "";
+}
 function verificationPanel(account) {
   const ms = (value) => typeof value === "number" && Number.isFinite(value) ? value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(2)} s` : "未上报";
   const chosenModel = (form) => form.elements.model.value === "__custom__" ? form.elements.customModel.value.trim() : form.elements.model.value;
@@ -547,7 +570,7 @@ function verificationPanel(account) {
   const catalogAbort = new AbortController();
   formModal(
     `模型验证 · ${account.name || "所选账号"}`,
-    `<div class="note">仅通过此账号发送请求，不会自动切换账号。模型目录不代表当前账号拥有全部模型权限。</div><label>模型<input name="model" list="verify-model-list" required maxlength="200" autocomplete="off" placeholder="选择或输入模型 ID"><datalist id="verify-model-list"></datalist></label><p id="verify-model-hint" class="hint" role="status">正在读取模型目录…</p><label>测试内容<textarea name="prompt" required maxlength="16000" rows="4" spellcheck="false">hi</textarea></label><label class="check-label"><input type="checkbox" required>确认发送真实请求，将消耗账号模型额度</label><section id="verify-result" class="verification-result" aria-live="polite" hidden><div class="section-head"><strong id="verify-result-title">等待响应</strong><span id="verify-elapsed" class="numeric"></span></div><div id="verify-metrics" class="verification-metrics"></div><pre id="verify-output" class="verification-output"></pre></section>`,
+    `<div class="note">仅通过此账号发送请求，不会自动切换账号。模型目录不代表当前账号拥有全部模型权限。</div><label>模型<input name="model" list="verify-model-list" required maxlength="200" autocomplete="off" placeholder="选择或输入模型 ID"><datalist id="verify-model-list"></datalist></label><p id="verify-model-hint" class="hint" role="status">正在读取模型目录…</p><div class="verify-presets" role="group" aria-label="预设测试">${VERIFY_PRESETS.map((p, i) => `<button type="button" class="small" data-preset="${i}">${esc(p.label)}</button>`).join("")}</div><label>测试内容<textarea name="prompt" required maxlength="16000" rows="6" spellcheck="false">hi</textarea></label><p id="verify-preset-hint" class="hint" hidden></p><label class="check-label"><input type="checkbox" required>确认发送真实请求，将消耗账号模型额度</label><section id="verify-result" class="verification-result" aria-live="polite" hidden><div class="section-head"><strong id="verify-result-title">等待响应</strong><span id="verify-elapsed" class="numeric"></span></div><div id="verify-metrics" class="verification-metrics"></div><pre id="verify-output" class="verification-output"></pre><div id="verify-preview" class="verification-preview" hidden><div class="section-head"><strong>HTML 渲染预览</strong><span class="hint">沙箱 iframe，仅允许脚本运行</span></div><iframe title="HTML 渲染预览" sandbox="allow-scripts"></iframe></div></section>`,
     "发送测试",
     async (form, signal) => {
       const result = form.querySelector("#verify-result"), title = form.querySelector("#verify-result-title"), output = form.querySelector("#verify-output"), metrics = form.querySelector("#verify-metrics"), elapsed = form.querySelector("#verify-elapsed");
@@ -556,6 +579,8 @@ function verificationPanel(account) {
       title.textContent = "请求中";
       output.textContent = "等待模型响应…";
       metrics.replaceChildren();
+      form.querySelector("#verify-preview").hidden = true;
+      form.querySelector("#verify-preview iframe").srcdoc = "";
       elapsed.textContent = "0 ms";
       clearInterval(ticker);
       ticker = setInterval(() => { elapsed.textContent = `已等待 ${ms(performance.now() - started)}`; }, 200);
@@ -564,6 +589,9 @@ function verificationPanel(account) {
         elapsed.textContent = `往返 ${ms(performance.now() - started)}`;
         metrics.innerHTML = `<dl>${kv("实际模型", data.model || chosenModel(form))}${kv("总耗时（服务端）", ms(data.durationMs))}${kv("首个文本片段", ms(data.firstTokenMs))}${kv("输入 / 输出 Tokens", `${num(data.usage?.inputTokens)} / ${num(data.usage?.outputTokens)}`)}${kv("总 Tokens / 推理 Tokens", `${num(data.usage?.totalTokens)} / ${num(data.usage?.reasoningTokens)}`)}${kv("缓存读取 / 写入 Tokens", `${num(data.usage?.cacheReadTokens)} / ${num(data.usage?.cacheWriteTokens)}`)}${kv("结束原因", data.finishReason ?? (failed ? "请求失败" : "未上报"))}</dl>`;
         output.textContent = data.outputText || (failed ? data.error?.message || "请求失败，未收到文本响应。" : "模型未返回文本内容。");
+        const html = extractHTML(data.outputText), preview = form.querySelector("#verify-preview");
+        preview.hidden = !html;
+        preview.querySelector("iframe").srcdoc = html || "";
       };
       try {
         const data = await api(`${accountPath(account.id)}/verify`, { method: "POST", body: { confirm: true, model: chosenModel(form), prompt: form.elements.prompt.value }, signal });
@@ -575,6 +603,14 @@ function verificationPanel(account) {
     },
   );
   const form = dialog.querySelector("form"), cleanup = modalCleanup;
+  form.querySelector(".verify-presets").addEventListener("click", (event) => {
+    const preset = VERIFY_PRESETS[event.target.closest("[data-preset]")?.dataset.preset];
+    if (!preset) return;
+    form.elements.prompt.value = preset.prompt;
+    const hint = form.querySelector("#verify-preset-hint");
+    hint.hidden = !preset.hint;
+    hint.textContent = preset.hint || "";
+  });
   const select = document.createElement("select");
   select.name = "model";
   select.required = true;
@@ -617,7 +653,7 @@ function detail(account) {
   const q = account.quota;
   modal(
     account.name || account.id,
-    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", account.email)}${kv("订阅", account.plan || q?.plan)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("额度检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("主要窗口重置", date(q?.primary?.resetAt))}${kv("次要窗口重置", date(q?.secondary?.resetAt))}${kv("主要 / 次要窗口秒数", `${text(q?.primary?.windowSeconds)} / ${text(q?.secondary?.windowSeconds)}`)}${kv("Credits", q?.credits ? `支持：${text(q.credits.supported)} / 启用：${text(q.credits.enabled)}` : null)}${kv("可用重置次数", q?.resetCredits?.availableCount)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("额度查询错误", q.errors) : ""}</dl><div class="actions">${button("编辑账号", "edit", account.id)}${button("设备授权", "login", account.id)}${button("刷新额度", "quota", account.id)}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}</div><div class="note risk">Credits 可能产生真实费用；额度重置不可撤销。下方操作均需要独立确认，系统不会自动执行。</div><div class="actions">${q?.credits?.supported === true && typeof q.credits.enabled === "boolean" ? button(q.credits.enabled ? "关闭 Credits" : "开启 Credits", "credits", account.id) : '<span class="hint">Credits 状态未知或不支持，暂不可变更。</span>'}${button("重置额度", "reset", account.id, "danger")}${button("删除账号", "delete", account.id, "danger")}</div>`,
+    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
   );
   const verify = document.createElement("button");
   verify.type = "button";
@@ -638,41 +674,85 @@ function detail(account) {
 }
 function showLoginJob(id, initial) {
   const abort = new AbortController();
-  let latest = initial;
+  let latest = initial, pollTimer, closeTimer, countdown;
+  const pollDeadline = Date.now() + 10 * 60 * 1000;
   modal(
     "设备授权",
     '<div id="login-job"></div>',
     button("手动刷新状态", "job-refresh", id),
   );
-  modalCleanup = () => abort.abort();
+  modalCleanup = () => { abort.abort(); clearTimeout(pollTimer); clearInterval(closeTimer); };
+  const copyLink = async (href) => {
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("unsupported");
+      await navigator.clipboard.writeText(href);
+      toast("授权链接已复制");
+    } catch {
+      const field = dialog.querySelector("#login-link-text");
+      if (field) { field.hidden = false; field.select(); }
+      toast("无法访问剪贴板，请手动复制下方链接");
+    }
+  };
   const paint = (job) => {
     latest = { ...latest, ...job };
     job = latest;
     const area = dialog.querySelector("#login-job");
     if (!area) return;
-    let link = "";
+    let link = "", href = "";
     try {
       const url = new URL(job.url);
       if (
         ["https:", "http:"].includes(url.protocol) &&
         !url.username &&
         !url.password
-      )
-        link = `<a href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">打开设备授权页面 ↗</a>`;
+      ) {
+        href = url.href;
+        link = `<div class="actions"><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">打开设备授权页面 ↗</a><button type="button" class="small" data-copy-link>复制链接</button></div><input id="login-link-text" class="mono" readonly hidden value="${esc(href)}" aria-label="授权链接">`;
+      }
     } catch {
       /* Untrusted URLs are never navigable. */
     }
-    area.innerHTML = `<div class="form"><div>${badge(job.status)}</div><p class="hint">在授权页面完成登录后，返回此处手动刷新状态。不会后台无限轮询。</p>${link}<pre>${esc(typeof job.instructions === "string" ? job.instructions : JSON.stringify(job.instructions ?? "请按授权页面提示完成登录。", null, 2))}</pre><dl>${kv("设备代码", job.userCode ?? job.code)}${kv("错误", job.error?.message ?? job.error ?? job.lastError ?? "无已报告错误")}</dl></div>`;
+    const done = job.status === "completed";
+    const hint = done
+      ? `<p class="hint" role="status">授权已完成，<span id="login-countdown">${countdown ?? 2}</span> 秒后自动关闭。</p>`
+      : `<p class="hint">打开链接，在 Kilo 页面输入下方设备码并批准。此处会自动检测状态（每 3 秒，最长 10 分钟），也可手动刷新。</p>`;
+    area.innerHTML = `<div class="form"><div>${badge(job.status)}</div>${hint}${done ? "" : link}<pre>${esc(typeof job.instructions === "string" ? job.instructions : JSON.stringify(job.instructions ?? "请按授权页面提示完成登录。", null, 2))}</pre><dl>${kv("设备码", job.userCode)}${kv("错误", job.error?.message ?? job.error ?? job.lastError ?? "无已报告错误")}</dl></div>`;
+    area.querySelector("[data-copy-link]")?.addEventListener("click", () => copyLink(href));
+    if (done && countdown === undefined) {
+      clearTimeout(pollTimer);
+      countdown = 2;
+      load();
+      closeTimer = setInterval(() => {
+        countdown -= 1;
+        const label = dialog.querySelector("#login-countdown");
+        if (label) label.textContent = countdown;
+        if (countdown <= 0) { clearInterval(closeTimer); if (!abort.signal.aborted) closeModal(); }
+      }, 1000);
+    }
+  };
+  const refresh = async () => {
+    const job = await api(`${accountPath(id)}/login`, { signal: abort.signal });
+    if (!abort.signal.aborted) paint(job);
+  };
+  const schedulePoll = () => {
+    clearTimeout(pollTimer);
+    if (abort.signal.aborted || !["pending", "authorizing"].includes(latest?.status) || Date.now() > pollDeadline) return;
+    pollTimer = setTimeout(async () => {
+      try { await refresh(); } catch { /* transient; next tick or manual refresh */ }
+      schedulePoll();
+    }, 3000);
   };
   paint(initial);
+  schedulePoll();
   dialog.querySelector('[data-action="job-refresh"]').onclick = async (
     event,
   ) => {
     const b = event.currentTarget;
     b.disabled = true;
     try {
-      paint(await api(`${accountPath(id)}/login`, { signal: abort.signal }));
-      if (!abort.signal.aborted) await load();
+      await refresh();
+      if (!abort.signal.aborted && latest.status !== "completed") await load();
+      schedulePoll();
     } catch (error) {
       if (!abort.signal.aborted) toast(error.message);
     } finally {
@@ -683,8 +763,8 @@ function showLoginJob(id, initial) {
 function importModal(type) {
   const isAccount = type === "account";
   formModal(
-    isAccount ? "导入账号授权" : "批量导入代理",
-    `${isAccount ? '<label>选择 JSON 文件<input type="file" name="file" accept=".json,application/json"></label>' : ""}<label>${isAccount ? "或粘贴授权 JSON（对象或数组）" : "每行一个代理"}<textarea name="data" spellcheck="false" autocomplete="off" placeholder="${isAccount ? "粘贴 JSON 内容；不会输出到日志" : "http://host:port\nsocks5h://user:pass@host:port\nhost:port:user:pass"}" ${isAccount ? "" : "required"}></textarea></label>${isAccount ? proxySelector("") : '<p class="hint">支持 http / https / socks5 / socks5h URL，或 host:port:user:pass。</p>'}<p class="hint">导入成功后将清空文件与粘贴内容。部分失败时只展示错误索引，请单独重试失败项。</p>`,
+    isAccount ? "导入 Kilo Key" : "批量导入代理",
+    `${isAccount ? '<label>选择文件（auth.json 或每行一个 Key）<input type="file" name="file" accept=".json,.txt,application/json,text/plain"></label>' : ""}<label>${isAccount ? "或粘贴 Kilo API Key（每行一个），或 Kilo auth.json / JSON 数组" : "每行一个代理"}<textarea name="data" spellcheck="false" autocomplete="off" placeholder="${isAccount ? "每行一个 Kilo API Key；不会输出到日志" : "http://host:port\nsocks5h://user:pass@host:port\nhost:port:user:pass"}" ${isAccount ? "" : "required"}></textarea></label>${isAccount ? proxySelector("") : '<p class="hint">支持 http / https / socks5 / socks5h URL，或 host:port:user:pass。</p>'}<p class="hint">导入成功后将清空文件与粘贴内容。部分失败时只展示错误索引，请单独重试失败项。</p>`,
     "安全导入",
     async (form, signal) => {
       let payload;
@@ -694,13 +774,15 @@ function importModal(type) {
           source = await form.elements.file.files[0].text();
         if (signal.aborted) return;
         let parsed;
-        try {
-          parsed = JSON.parse(source);
-        } catch {
-          throw new Error("请输入有效的 JSON 对象或数组。");
-        }
-        if (!parsed || typeof parsed !== "object")
-          throw new Error("授权数据必须为 JSON 对象或数组。");
+        const trimmed = source.trim();
+        if (!trimmed) throw new Error("请粘贴 Kilo API Key 或选择文件。");
+        if (/^[[{]/.test(trimmed)) {
+          try {
+            parsed = JSON.parse(trimmed);
+          } catch {
+            throw new Error("JSON 格式无效；纯 Key 请每行一个直接粘贴。");
+          }
+        } else parsed = trimmed;
         payload = {
           data: parsed,
           ...(form.elements.proxyId.value
@@ -808,8 +890,8 @@ async function action(name, id, target) {
       }
       let created;
       formModal(
-        "添加 ChatGPT 账号",
-        `<div class="note">先创建待授权账号，再通过设备授权安全连接。无需在控制台输入 ChatGPT 密码。</div><label>账号名称<input name="name" required maxlength="120" placeholder="例如：研发工作账号"></label>${proxySelector("")}`,
+        "添加 Kilo 账号",
+        `<div class="note">先创建待授权账号，再通过 Kilo 设备授权连接（在 kilo.ai 页面批准）。之后在 app.kilo.ai/byok 绑定 ChatGPT 订阅。</div><label>账号名称<input name="name" required maxlength="120" placeholder="例如：研发工作账号"></label>${proxySelector("")}`,
         "创建并开始授权",
         async (form, signal) => {
           if (!created) {

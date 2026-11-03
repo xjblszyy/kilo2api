@@ -20,18 +20,26 @@ try {
     await mkdir(process.env.SCREENSHOT_DIR, { recursive: true })
     await page.screenshot({ path: join(process.env.SCREENSHOT_DIR, "relay-desktop.png"), fullPage: true })
   }
+  // A fresh deployment may have no accounts yet; supply a mock row in the browser only.
+  await page.route("**/admin/control/accounts", async (route) => {
+    if (route.request().method() !== "GET") return route.continue()
+    const response = await route.fetch()
+    const body = await response.json()
+    if (!body.accounts?.length) body.accounts = [{ id: "00000000-0000-4000-8000-000000000001", name: "UI 测试账号", enabled: true, authState: "ready", runtime: { state: "stopped", active: 0 } }]
+    await route.fulfill({ response, json: body })
+  })
   await page.locator("nav").getByRole("button", { name: /账号/ }).click()
   await expect(page.getByRole("heading", { name: "账号", exact: true })).toBeVisible()
   await expect(page.getByRole("button", { name: "管理", exact: true }).first()).toBeVisible()
   let quotaIntercepted = 0
   await page.route("**/admin/control/accounts/*/quota", async (route) => {
     quotaIntercepted++
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ quota: { primary: { usedPercent: 20, resetAt: Math.floor(Date.now() / 1000) + 3600 }, secondary: { usedPercent: 10, resetAt: Math.floor(Date.now() / 1000) + 604800 }, credits: { supported: false, enabled: null, balance: 12.5 }, resetCredits: { availableCount: 2, expiresAt: Date.now() + 864000000 }, checkedAt: Date.now(), errors: [] } }) })
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ quota: { provider: "kilo", email: "kilo@example.com", balance: 12.5, byok: { connected: true, models: ["gpt-6.1-sol", "gpt-6.1-terra"] }, checkedAt: Date.now(), errors: [] } }) })
   })
-  await page.getByRole("button", { name: "查询额度", exact: true }).first().click()
-  await expect(page.locator("table").first()).toContainText("剩余重置：2 次")
-  await expect(page.locator("table").first()).toContainText("剩余积分：12.5")
-  await expect(page.locator("table").first()).toContainText("主窗口重置剩余：")
+  await page.getByRole("button", { name: "查询状态", exact: true }).first().click()
+  await expect(page.locator("table").first()).toContainText("BYOK 已绑定")
+  await expect(page.locator("table").first()).toContainText("可用模型 2 个")
+  await expect(page.locator("table").first()).toContainText("Kilo 余额：$12.5")
   expect(quotaIntercepted).toBe(1)
   await page.getByRole("button", { name: "管理", exact: true }).first().click()
   await expect(page.getByRole("dialog")).toBeVisible()
@@ -63,20 +71,11 @@ try {
   expect(verificationIntercepted).toBe(1)
   await page.getByRole("button", { name: "关闭", exact: true }).click()
   await page.getByRole("button", { name: "管理", exact: true }).first().click()
-  // Intercept a destructive request entirely in the test browser. Never spend
-  // real reset credits merely to validate the uncertain-result UI contract.
-  let resetIntercepted = 0
-  await page.route("**/admin/control/accounts/*/reset", async (route) => {
-    resetIntercepted++
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ status: "unknown", action: { status: "unknown", requestId: "browser-contract-only" } }) })
-  })
-  await page.getByRole("button", { name: "重置额度", exact: true }).click()
-  await page.getByRole("checkbox").check()
-  await page.getByRole("button", { name: "确认执行", exact: true }).click()
-  await expect(page.getByRole("heading", { name: "操作结果未确认", exact: true })).toBeVisible()
-  expect(resetIntercepted).toBe(1)
-  await expect(page.getByText(/不要再次发起消耗操作/)).toBeVisible()
-  await page.getByRole("button", { name: "查看操作记录" }).click()
+  // Kilo accounts: ChatGPT credits / reset-card controls are retired; BYOK guidance is shown.
+  await expect(page.getByRole("button", { name: "重置额度", exact: true })).toHaveCount(0)
+  await expect(page.getByRole("dialog").getByRole("link", { name: "app.kilo.ai/byok" })).toBeVisible()
+  await page.getByRole("button", { name: "关闭", exact: true }).click()
+  await page.locator("nav").getByRole("button", { name: /调用记录/ }).click()
   await expect(page.getByRole("heading", { name: "调用记录", exact: true })).toBeVisible()
   await page.route("**/admin/control/usage", async (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ usage: [{ accountId: "private-internal-account-id", accountName: "可读账号名称", model: "test", protocol: "verification", status: "completed", inputTokens: 2, outputTokens: 3, durationMs: 1250, createdAt: new Date().toISOString() }] }) }))
   await page.getByRole("button", { name: "刷新", exact: true }).click()

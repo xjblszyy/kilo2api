@@ -1,6 +1,6 @@
-# kilo2api PoC：Kilo runtime 工具调用桥接
+# kilo2api：Kilo runtime 工具调用桥接
 
-验证链路：外部 OpenAI 客户端（API key）→ control API → Docker 中的 `kilo serve` → ChatGPT/Codex backend，覆盖 `/v1/chat/completions` 与 `/v1/responses` 的客户端工具调用。设计见 `../docs/kilo-runtime-validation-design.md`「工具调用桥接」。
+链路：外部 OpenAI 客户端（API key）→ control API → 每账号 Docker 中的 `kilo serve`（provider `kilo`）→ Kilo 网关 `ai-gateway.kilo.ai` → 该 Kilo 账号绑定的 ChatGPT 订阅（BYOK），覆盖 `/v1/chat/completions` 与 `/v1/responses` 的客户端工具调用。设计见 `docs/kilo-runtime-validation-design.md`「工具调用桥接」。
 
 ## 当前网关接口
 
@@ -14,7 +14,7 @@ Node.js 24，SQLite 使用 Node 内置模块；`proxy-chain` 用于认证代理�
 | `POST /v1/responses` | 网关 API Key | Responses JSON / SSE、工具回填与 `previous_response_id` |
 | `POST /v1/responses/compact` | 网关 API Key | 生成本网关可回填的加密摘要，不支持 SSE |
 | `GET /admin/auth/methods` | 独立 Admin Key | 查看 Kilo 的 OpenAI 登录方式及原始索引 |
-| `POST /admin/auth/login` | 独立 Admin Key | 开始 ChatGPT headless/device OAuth |
+| `POST /admin/auth/login` | 独立 Admin Key | 开始 Kilo 设备授权（共享 runtime） |
 | `GET /admin/auth/status` | 独立 Admin Key | 查询当前授权任务，不返回 token 或验证码 |
 | `GET /admin/account` | 独立 Admin Key | 查询配置状态和模型目录，不返回凭据 |
 
@@ -26,42 +26,30 @@ Node.js 24，SQLite 使用 Node 内置模块；`proxy-chain` 用于认证代理�
 
 - 总览、账号、代理、调用记录/审计及接入设置均读取真实后端数据，没有预置演示账号或假额度。
 - 左侧“模型列表”展示完整目录。保存勾选项后成为所有账号共享的白名单，同时过滤 `/v1/models` 并在 Chat、Responses、compact 和模型验证入口强制校验。未配置白名单时默认全部放行；显式空数组禁用全部模型，不会恢复为全选。禁用当前默认模型会自动选择第一个启用项，并一起回写 `.env`；重启读取时也保持有效默认值。
-- 添加账号可创建独立 Kilo Docker runtime，并生成 headless/device 授权链接。设备码由用户在 OpenAI 页面输入；手动查询授权进度。默认最多同时运行 8 个新账号 runtime，可在设置页修改。
-- 支持导入 Kilo `openai` OAuth 对象、Codex `tokens` 对象以及账号数组；按 workspace 身份去重。导入仅表示格式接收，不表示在线认证或刷新已验证。
+- **账号即 Kilo 账号。** 添加账号会创建独立 Kilo Docker runtime 并发起 Kilo 设备授权：控制台给出 `app.kilo.ai/device-auth?code=XXXX-XXXX` 链接（可复制），在 Kilo 页面核对设备码并批准，得到的 Kilo token 只保存在该账号的 runtime 目录。轮询用的设备码不会返回给页面。默认最多同时运行 8 个账号 runtime，可在设置页修改。
+- **BYOK 绑定在 Kilo 官网完成。** 每个 Kilo 账号需在 <https://app.kilo.ai/byok> 用 “Sign in with ChatGPT” 绑定 ChatGPT 订阅（CLI 没有对应入口）。之后 Kilo 网关对 `openai/*` 模型的 Responses 请求经该订阅提供，不扣 Kilo 余额。
+- 也可导入 Kilo API Key：每行一个，或 `{"key": ...}`、Kilo `auth.json`（`{"kilo": {...}}`）及其数组；按 token 中的 `kiloUserId` 去重。导入只校验格式，不代表在线有效，导入后点“查询状态”确认。
 - 支持批量导入 HTTP/HTTPS/SOCKS5 代理 URL 或 `host:port:user:password`。代理密码在数据库加密、列表脱敏；绑定账号后经带随机认证的 HTTP 桥接供容器使用。不绑定代理的新增账号使用直连。原服务的部署出口单独展示为代理记录。
-- 额度查询读取 Codex 后端实际窗口、重置时间和重置卡，不是 ChatGPT 全产品统一额度，也不是 Kilo 余额。私有接口可能变化或返回 403；未知保持未知，不填零。
-- 积分操作是账号个人 credits 开关；重置操作会消耗已有重置权益。必须二次确认、持久化 requestId，并记录审计。模糊响应标记 `unknown`，阻止新请求 ID 再次消耗；只有在官方页面人工核实后才能在调用记录中解除本地保护锁。
-- OAuth 刷新仍由各自 Kilo 独占。若只读额度查询提示 token 待刷新，可显式点击“模型验证”，发起一次小型实际模型请求，然后重新查询额度；这会消耗少量模型额度。模型验证可绕过过期的本地额度缓存，但不能绕过上游限制。
+- “查询状态”读取 Kilo 资料（邮箱）、Kilo 余额（`/api/profile/balance`）和带该账号 token 的网关模型目录；目录中被 Kilo 标记 `hasUserByokAvailable` 的 `openai/*` 模型即为可经 ChatGPT BYOK 提供的模型。授权完成后会自动查询一次。
+- **防止误扣余额：** Kilo 网关没有“只走 BYOK”的开关，不符合条件的请求会静默改扣 Kilo 余额。因此调度会跳过最近一次查询显示“未绑定 BYOK”或请求模型不在其 BYOK 列表中的账号（指定账号时返回 `409 byok_unavailable`）；从未查询过的账号不受限制。模型目录只暴露 OpenAI 模型。ChatGPT 订阅自身用尽时，Kilo 原样返回 429，不会改扣余额。
+- 原 ChatGPT 额度窗口、credits 开关和重置卡操作不适用于 Kilo 账号，已下线（接口返回 `410`）。
 - 模型验证支持从真实目录选择或手动输入模型 ID、编辑默认 `hi` 的测试内容；结果显示完整文本、服务端总耗时、首个文本片段耗时、往返耗时和 runtime 上报的 Token 用量。截断或中断不会显示为验证成功。
-- 账号列表提供“查询额度”，展示实际剩余重置次数、窗口重置倒计时、重置权益到期时间及积分余额。积分余额独立于 credits 使用开关；缺失字段显示未知。调用记录显示账号名称，删除后保留名称快照。
+- 账号列表展示 BYOK 绑定状态、可用模型数和 Kilo 余额；缺失字段显示未知。调用记录显示账号名称，删除后保留名称快照。
 - 删除新账号会取消遗留的设备授权并清理对应 runtime；仍然拒绝删除有活跃推理的账号，不会自动终止真实请求。
 - 设置页默认读取环境配置，支持编辑默认模型、并发数、超时、压缩阈值/保留消息数、运行容器上限和导入上限。保存仅原子回写 `.env` 的对应字段并用于后续请求；已有请求、其他配置及密钥不受影响。Base URL 为监听地址派生值，监听端口和密钥仍由部署管理。
 - 并发数是所有账号共享的模型生成上限，包含对外对话、压缩摘要和管理页模型验证，不是每账号各一份；额度查询不计入模型并发。设置页默认掩码回显业务 API Key，显式“显示/复制”才通过 Admin Key 鉴权接口返回完整值；该接口禁止缓存且审计不记录密钥本身，完整值不写入浏览器存储。
 - 外部请求可用 `X-Kilo-Account-Id` 指定账号。Responses 的 `previous_response_id`、网关生成的工具调用和 `prompt_cache_key` 维护账号绑定；冲突时拒绝，不悄悄换号。普通无标识的独立新请求按活跃数和最近使用选择账号。
-- 原单账号 runtime 作为兼容账号展示，可禁用调度、验证和查询额度；其代理/启停由部署配置管理，不能从 UI 删除或重新授权。添加新账号可使用完整隔离管理流程。
+- 共享 runtime（compose 中的 `kilo2api-runtime`）提供模型目录和健康检查，并作为兼容账号展示。它只有在 `runtime-data/kilo/auth.json` 含 `kilo` 凭据时才作为账号显示并参与调度；否则在控制台隐藏（列表、总览、按 ID 访问均不可见），只负责模型目录和健康检查。
 
 元数据保存在 `control-data/control.sqlite`，代理及待导入凭据采用 AES-GCM 加密；默认密钥从 Internal Token 独立派生，可用 `KILO2API_CONTROL_KEY` 显式设置。不要随意更换该密钥。导入凭据首次写入账号 runtime 后清除数据库中的初始副本，后续刷新以 runtime 文件为准。`control-data/runtimes/<id>/auth.json` 是 Kilo 必需的明文凭据文件，目录 0700 / 文件 0600；应将整个数据目录和原始密钥安全备份，必要时使用磁盘加密。数据库备份不等于完整凭据备份。
 
-浏览器测试：`npm run test:ui`；默认读取本地管理密钥，实际访问控制台，但对重置消耗请求做浏览器内拦截，不使用真实权益。隔离 Docker 测试：设置 `KILO2API_TEST_URL` 与 `KILO2API_TEST_ADMIN_FILE` 后执行 `npm run test:control`，只创建/删除无凭据的临时账号，不能对正在使用的账号执行。
+浏览器测试：`npm run test:ui`；默认读取本地管理密钥，实际访问控制台，对状态查询等请求做浏览器内拦截。隔离 Docker 测试：设置 `KILO2API_TEST_URL` 与 `KILO2API_TEST_ADMIN_FILE` 后执行 `npm run test:control`，只创建/删除无凭据的临时账号，不能对正在使用的账号执行。
 
-### 登录自己的 ChatGPT 账号
+### 授权说明
 
-不必复制已有 CLI 的凭据。使用 `.env.example` 的字段配置自己的独立密钥；不要直接使用示例占位值。保留 `runtime-data/kilo` 挂载目录，供 Kilo 自行保存及刷新 OAuth 凭据。
+推荐在控制台“添加账号”中完成 Kilo 设备授权。返回 `202` 后网关只启动一次 Kilo callback 轮询，最多等待十分钟；批准在 Kilo 页面完成，不提交给网关。授权失败或超时后状态为 `restart_required`，需停止并重启该账号 runtime 后再授权，避免未结束的轮询与新任务竞争。
 
-```bash
-# runtime 和 control API 启动后，向管理接口发起登录。
-curl http://127.0.0.1:8790/admin/auth/login \
-  -H "Authorization: Bearer $KILO2API_ADMIN_KEY" \
-  -H 'Content-Type: application/json' -d '{}'
-
-# 在返回的 OpenAI url 页面输入 instructions 中的验证码，然后查询状态。
-curl http://127.0.0.1:8790/admin/auth/status \
-  -H "Authorization: Bearer $KILO2API_ADMIN_KEY"
-```
-
-返回 `202` 后网关只启动一次 Kilo callback 请求，最多等待十分钟。验证码输入在 OpenAI 页面，不提交给网关 callback。登录过程中推理返回 `409`；有活跃推理时不能开始登录。授权失败或超时后，状态为 `restart_required`，需重启 runtime 和网关再授权，避免 Kilo 未结束的 device 轮询与新任务竞争。不要在授权进行中单独重启网关。
-
-OAuth token 不经公网 API 返回。刷新由单个 Kilo runtime 管理；不要将同一账号认证目录同时交给多个独立 runtime 刷新。`/admin/account` 的 `configured` 仅表示 provider 已加载，`verified:false` 明确表示没有代替用户发起真实模型调用。
+Kilo token 不经公网 API 返回，有效期约 5 年，没有刷新流程；撤销后“查询状态”会显示 Key 无效。不要将同一账号认证目录同时交给多个独立 runtime。`/admin/account` 的 `configured` 仅表示 provider 已加载，`verified:false` 表示没有代替用户发起真实模型调用。
 
 ### 客户端配置
 
@@ -114,37 +102,50 @@ control/                 control API（Node 24，无依赖）
   bridge.mjs             一次请求 = 一个 Kilo turn；事件翻译与清理
   mcp.mjs                按请求暴露客户端工具的 MCP endpoint
   openai.mjs             Chat Completions / Responses 协议转换
+ui/                      管理控制台静态页面
 scripts/
+  init-env.sh            生成带随机密钥的 .env
   vendor-kilo.sh         下载 Kilo linux 二进制到 runtime/vendor
   start-control.sh       在宿主机启动 control API
   probe-runtime.sh       绕过 control API 直接探测 runtime
   e2e.mjs                端到端用例
 runtime-data/kilo/       runtime 的 Kilo 数据目录（auth.json），不入库
 .env                     密钥与端口，不入库
+control-data/            控制面数据库、管理密钥、各账号 runtime 凭据，不入库
+Makefile                 部署与运维命令
 ```
 
-## 运行
+## 部署（Makefile）
+
+依赖：Node.js ≥ 24、npm、Docker（含 compose 插件）、openssl。`make help` 查看全部命令。
 
 ```bash
-# 1. 预置 OAuth 状态（来自本机已登录的 Kilo CLI）
-mkdir -p runtime-data/kilo && cp ~/.local/share/kilo/auth.json runtime-data/kilo/
+git clone git@github.com:xjblszyy/kilo2api.git && cd kilo2api
+make setup     # 检查环境；生成带随机密钥的 .env；npm ci；下载 Kilo 二进制；构建 kilo2api-runtime:latest
+make up        # 启动共享 runtime 容器 + 后台启动 control API（pid/日志在 .run/）
+make status    # 进程与容器状态；make logs 跟踪日志；make health 检查 runtime 连通
+```
 
-# 2. .env
-cat > .env <<EOF
-KILO_SERVER_PASSWORD=$(openssl rand -hex 16)
-KILO2API_INTERNAL_TOKEN=$(openssl rand -hex 16)
-KILO2API_API_KEY=sk-poc-$(openssl rand -hex 12)
-PORT=8790
-KILO2API_CONTROL_URL=http://host.docker.internal:8790
-RUNTIME_HTTPS_PROXY=http://host.docker.internal:7897   # 宿主机代理，不需要可留空
-EOF
+更新代码：`make deploy`（`git pull --ff-only` → `npm ci` → 重建镜像 → 重启）。需要开机自启时执行 `make install-systemd`，之后改用 `sudo systemctl restart kilo2api` / `journalctl -u kilo2api -f`，不要再混用 `make start/stop`。
 
-# 3. 启动
+管理密钥写在 `control-data/admin-key`。`control-data/`、`runtime-data/` 和 `.env` 是全部运行状态（含凭据），不入库，迁移或备份时要一起处理。
+
+**Linux 服务器注意：**
+
+- runtime 容器通过 `host.docker.internal` 回调 control API。Linux 上它会解析为 docker0 网关（通常 `172.17.0.1`），所以 `make env` 在 Linux 下会把 `HOST` 设为该地址，而不是 `127.0.0.1`。此时控制台地址为 `http://172.17.0.1:8790/console/`，外部访问请用 SSH 隧道或 HTTPS 反向代理。
+- 启用了 ufw/firewalld 时，需放行 Docker 网段访问宿主机 8790 端口，以及账号代理桥接使用的随机端口，例如 `ufw allow from 172.16.0.0/12`。
+- 服务器能直连 chatgpt.com 时 `RUNTIME_HTTPS_PROXY` 留空，否则填写出口代理。
+- 共享 runtime（兼容账号）需要 `runtime-data/kilo/auth.json`。未预置时它会自动禁用调度，直接用「添加账号」做 Kilo 设备授权即可。
+
+### 手动运行（开发调试）
+
+```bash
+scripts/init-env.sh                 # 或手动按 .env.example 填写
 scripts/vendor-kilo.sh
 docker compose up -d --build
-scripts/start-control.sh            # 另开终端；KILO2API_DEBUG=1 可打印事件时序
+scripts/start-control.sh            # 前台运行；KILO2API_DEBUG=1 可打印事件时序
 
-# 4. 验证
+# 真实上游端到端验证
 set -a; . ./.env; set +a
 node scripts/e2e.mjs                # chat chat-stream responses responses-stream safety
 ```

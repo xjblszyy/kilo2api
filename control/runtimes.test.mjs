@@ -59,14 +59,14 @@ test("seeds isolated 0600 auth, consumes pending credentials, and coalesces star
   assert.equal(f.calls.filter((c) => c[0] === "create").length, 2)
   for (const id of [A, B]) {
     const path = join(f.dataDir, "runtimes", id, "auth.json")
-    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { openai: oauth })
+    assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { kilo: oauth })
     assert.equal((await stat(path)).mode & 0o777, 0o600)
     assert.equal(f.pending.get(id), null)
     assert.equal(f.accounts.get(id).authState, "ready")
     const args = f.calls.find((c) => c[0] === "create" && c.includes(`kilo2api-${id}`))
     assert.ok(args.includes("127.0.0.1::4096"))
     assert.ok(args.includes(`${join(f.dataDir, "runtimes", id)}:/root/.local/share/kilo`))
-    assert.ok(args.includes("kilo2api-runtime:poc"))
+    assert.ok(args.includes("kilo2api-runtime:latest"))
   }
   for (const env of f.envs) {
     await assert.rejects(access(env.path))
@@ -94,11 +94,11 @@ test("never overwrites refreshed auth and never resurrects consumed credentials"
   await f.manager.stop(A)
   const path = join(f.dataDir, "runtimes", A, "auth.json")
   const refreshed = { ...oauth, access: "refreshed", refresh: "rotated" }
-  await writeFile(path, JSON.stringify({ openai: refreshed }))
+  await writeFile(path, JSON.stringify({ kilo: refreshed }))
   f.pending.set(A, oauth)
   assert.deepEqual(await f.manager.readAuth(A), refreshed)
   await f.manager.start(A)
-  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { openai: refreshed })
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), { kilo: refreshed })
   await f.manager.stop(A)
   await rm(path)
   await assert.rejects(f.manager.start(A), /auth.*missing/i)
@@ -228,7 +228,7 @@ test("auth controllers are per-instance, block inference and stop, and reject st
   await f.manager.stop(A)
   await f.manager.start(A)
   assert.equal(auth.config.isBusy(), true)
-  await assert.rejects(async () => auth.config.kilo.call("POST", "/provider/openai/oauth/callback"), { status: 409 })
+  await assert.rejects(async () => auth.config.kilo.call("POST", "/provider/kilo/oauth/callback"), { status: 409 })
 })
 
 test("accounts without imported auth can provision a login runtime without marking auth ready", async (t) => {
@@ -248,8 +248,8 @@ for (const outcome of ["success", "failure"]) {
       createKilo: () => ({
         start: async () => {}, stop: async () => { stops++ },
         call: async (method, path, body, options) => {
-          if (path === "/provider/auth") return { openai: [{ type: "oauth", label: "ChatGPT headless" }] }
-          if (path.endsWith("/authorize")) return { method: "auto", url: "https://auth.openai.com/codex/device", instructions: "Enter test code" }
+          if (path === "/provider/auth") return { kilo: [{ type: "oauth", label: "Kilo Gateway (Device Authorization)" }] }
+          if (path.endsWith("/authorize")) return { method: "auto", url: "https://app.kilo.ai/device-auth?code=TEST", instructions: "Enter test code" }
           if (path.endsWith("/callback")) { callbackSignal = options?.signal; entered.resolve(); return callback }
           return { healthy: true }
         },
@@ -284,7 +284,7 @@ for (const outcome of ["success", "failure"]) {
     const path = join(f.dataDir, "runtimes", A, "auth.json")
     assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {})
     // Simulate parent removal after stop, with a stale credential file left behind.
-    await writeFile(path, JSON.stringify({ openai: oauth }))
+    await writeFile(path, JSON.stringify({ kilo: oauth }))
     let lateUpdates = 0
     f.store.updateAccount = () => { lateUpdates++ }
     f.accounts.delete(A)
@@ -338,7 +338,7 @@ test("successful login callback reads runtime-owned credentials and marks accoun
       start: async () => {}, stop: async () => {},
       call: async (method, path) => {
         if (path.endsWith("/callback")) {
-          await writeFile(join(f.dataDir, "runtimes", A, "auth.json"), JSON.stringify({ openai: { ...oauth, access: "login-access" } }))
+          await writeFile(join(f.dataDir, "runtimes", A, "auth.json"), JSON.stringify({ kilo: { ...oauth, access: "login-access" } }))
           return true
         }
         return { healthy: true }
@@ -348,7 +348,7 @@ test("successful login callback reads runtime-owned credentials and marks accoun
   })
   f.pending.set(A, null)
   await f.manager.authController(A)
-  assert.equal(await config.kilo.call("POST", "/provider/openai/oauth/callback", {}), true)
+  assert.equal(await config.kilo.call("POST", "/provider/kilo/oauth/callback", {}), true)
   assert.equal(f.accounts.get(A).authState, "ready")
   assert.equal((await f.manager.readAuth(A)).access, "login-access")
 })

@@ -10,7 +10,10 @@ COPY plugin/kilo2api-bridge.js /root/.config/kilo/plugin/kilo2api-bridge.js
 ENV PATH=/opt/kilo:$PATH \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
-RUN mkdir -p /workspace
+# Kilo's device login runs `xdg-open <url>` without an error handler; the image has
+# no browser, so provide a no-op that succeeds. The URL is shown in the admin console.
+RUN printf '#!/bin/sh\nexit 0\n' > /usr/local/bin/xdg-open && chmod +x /usr/local/bin/xdg-open \
+ && mkdir -p /workspace
 WORKDIR /workspace
 
 EXPOSE 4096

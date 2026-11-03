@@ -9,6 +9,16 @@ import { createBridge } from "./bridge.mjs"
 import { createResponseStore } from "./state.mjs"
 import { createAccountAuth } from "./auth.mjs"
 import { RequestError, parseChat, parseResponses, sendError, sendJSON, writeChat, writeResponses } from "./openai.mjs"
+import { PROVIDER, isByokFamily, fromRuntimeModel } from "./provider.mjs"
+import { kiloIdentity } from "./imports.mjs"
+
+// Kilo gateway catalog, narrowed to OpenAI models (the only ones a linked
+// ChatGPT subscription can serve) and exposed under bare IDs.
+async function catalog(kilo) {
+  const providers = await kilo.call("GET", "/provider")
+  const provider = providers.all?.find((item) => item.id === PROVIDER)
+  return Object.entries(provider?.models ?? {}).filter(([id]) => isByokFamily(id)).map(([id, value]) => ({ id: fromRuntimeModel(id), name: value.name ?? id }))
+}
 
 export function readConfig(env = process.env) {
   const required = (name) => {
@@ -57,7 +67,7 @@ export function readConfig(env = process.env) {
     stateMaxBytes: integer("KILO2API_STATE_MAX_BYTES", 64 * 1024 * 1024),
     stateTtlMs: integer("KILO2API_STATE_TTL_MS", 3_600_000),
     controlDir: resolve(env.KILO2API_CONTROL_DIR ?? fileURLToPath(new URL("../control-data", import.meta.url))),
-    runtimeImage: env.KILO2API_RUNTIME_IMAGE ?? "kilo2api-runtime:poc",
+    runtimeImage: env.KILO2API_RUNTIME_IMAGE ?? "kilo2api-runtime:latest",
   }
   const secrets = [config.apiKey, config.internalToken, config.adminKey].filter(Boolean)
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(config.model)) throw new Error("invalid KILO2API_DEFAULT_MODEL")
@@ -193,9 +203,7 @@ export function createGateway({ config, kilo, bridge, compaction, contexts = new
       if (url.pathname.startsWith("/v1/")) {
         if (!bearer(req, config.apiKey)) return sendError(res, { status: 401, code: "invalid_api_key", message: "invalid API key" })
         if (url.pathname === "/v1/models" && req.method === "GET") {
-          const providers = await kilo.call("GET", "/provider")
-          const provider = providers.all?.find((p) => p.id === "openai")
-          const models = (providers.connected?.includes("openai") ? Object.keys(provider?.models ?? {}) : []).filter((id) => !Array.isArray(config.allowedModels) || config.allowedModels.includes(id))
+          const models = (await catalog(kilo)).map((m) => m.id).filter((id) => !Array.isArray(config.allowedModels) || config.allowedModels.includes(id))
           return sendJSON(res, 200, { object: "list", data: models.map((id) => ({ id, object: "model", created: 0, owned_by: "openai" })) })
         }
         const routes = { "/v1/chat/completions": "chat", "/v1/responses": "responses", "/v1/responses/compact": "compact" }
@@ -236,13 +244,21 @@ async function main() {
   await chmod(join(config.controlDir, "admin-key"), 0o600)
   const legacyFile = fileURLToPath(new URL("../runtime-data/kilo/auth.json", import.meta.url))
   const legacyCredentials = async () => {
-    try { return JSON.parse(await readFile(legacyFile, "utf8")).openai ?? null }
+    try { return JSON.parse(await readFile(legacyFile, "utf8"))[PROVIDER] ?? null }
     catch { throw Object.assign(new RequestError("existing runtime credentials are unavailable"), { status: 409, code: "auth_unavailable" }) }
   }
   let legacy = database.listAccounts().find((a) => a.authState === "legacy")
   if (!legacy) {
     const credentials = await legacyCredentials().catch(() => null)
-    legacy = database.createAccount({ name: "现有 ChatGPT 账号", authState: "legacy", ...(credentials?.accountId ? { identityHash: createHash("sha256").update(credentials.accountId).digest("hex") } : {}) })
+    const identity = kiloIdentity(credentials)
+    legacy = database.createAccount({ name: "共享 Kilo runtime 账号", authState: "legacy", ...(identity ? { identityHash: createHash("sha256").update(identity).digest("hex") } : {}) })
+  }
+  // The shared runtime only serves traffic when it holds Kilo credentials;
+  // without them it would fail every request, so keep it out of scheduling.
+  const legacyReady = Boolean(await legacyCredentials().catch(() => null))
+  if (legacy.enabled && !legacyReady) {
+    legacy = database.updateAccount(legacy.id, { enabled: false, lastError: "shared runtime has no Kilo credentials (runtime-data/kilo/auth.json)" })
+    console.warn("kilo2api: shared runtime account disabled: no Kilo credentials in runtime-data/kilo/auth.json")
   }
   let defaultProxy = process.env.RUNTIME_HTTPS_PROXY || undefined
   if (defaultProxy) { const proxy = new URL(defaultProxy); if (proxy.hostname === "host.docker.internal") proxy.hostname = "127.0.0.1"; defaultProxy = proxy.href }
@@ -288,10 +304,10 @@ async function main() {
     legacyBridge = nextBridge
     Object.assign(compaction, nextCompaction)
   } })
-  control = createControlPlane({ store: database, runtimes, quota: createQuotaClient(), config, settingsManager, getModels: async () => {
-    const providers = await kilo.call("GET", "/provider")
-    const provider = providers.all?.find((item) => item.id === "openai")
-    return Object.entries(provider?.models ?? {}).map(([id, value]) => ({ id, name: value.name ?? id }))
+  // Without Kilo credentials the shared runtime only serves the catalog and health
+  // checks; it is not an account, so the console does not list it.
+  control = createControlPlane({ store: database, runtimes, quota: createQuotaClient(), config, settingsManager, hidden: new Set(legacyReady ? [] : [legacy.id]), getModels: async () => {
+    return catalog(kilo)
   } })
   const bridge = control
   compaction = createCompaction({ key: config.compactionKey, runTurn: bridge.runTurn, thresholdTokens: config.thresholdTokens, retainMessages: config.retainMessages })
