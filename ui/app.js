@@ -291,9 +291,27 @@ function byokState(q) {
     ? { label: "BYOK 已绑定", tone: "good", hint: `可用模型 ${q.byok.models.length} 个` }
     : { label: "未绑定 BYOK", tone: "bad", hint: "请在 app.kilo.ai/byok 绑定 ChatGPT；未绑定前不参与调度" };
 }
+// Kilo only knows whether OpenAI has answered "plan limit reached"; the remaining
+// allowance itself is shown solely on chatgpt.com/settings/usage.
+function chatgptLimit(q) {
+  const limit = q?.chatgpt?.usageLimit;
+  if (!limit) return null;
+  const until = limit.resetsAt ? Date.parse(limit.resetsAt) : Date.parse(limit.reachedAt) + 5 * 3600 * 1000;
+  return Number.isFinite(until) && until > Date.now() ? { until, exact: Boolean(limit.resetsAt) } : null;
+}
+function chatgptQuotaLine(q) {
+  const c = q?.chatgpt;
+  if (!c) return `${badge("未知")}<div class="quota-meta">未查询到 ChatGPT 绑定状态</div>`;
+  if (c.state !== "connected") return `${badge(c.state === "error" ? "需重新绑定" : "未绑定", "bad")}<div class="quota-meta">${esc(c.errorMessage || "请在 app.kilo.ai/byok 绑定 ChatGPT")}</div>`;
+  const limited = chatgptLimit(q);
+  const link = '<a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">查看剩余额度 ↗</a>';
+  return limited
+    ? `${badge("额度已用尽", "bad")}<div class="quota-meta" title="${esc(date(limited.until))}">${limited.exact ? "预计" : "约"} ${esc(until(limited.until))} 后恢复 · 暂停调度</div><div class="quota-meta">${link}</div>`
+    : `${badge("额度正常", "good")}<div class="quota-meta">未触发套餐上限 · ${link}</div>`;
+}
 function quotaBalance(q) {
   const balance = typeof q?.balance === "number" ? `$${num(q.balance)}` : "未知";
-  return `<div class="quota-balance"><strong>Kilo 余额：${esc(balance)}</strong></div><div class="quota-meta">BYOK 请求不扣余额；不符合条件时会扣</div>`;
+  return `${chatgptQuotaLine(q)}<div class="quota-meta">Kilo 余额 ${esc(balance)}（BYOK 不扣）</div>`;
 }
 function quotaBars(q) {
   const s = byokState(q);
@@ -338,7 +356,7 @@ function accountSection(list, compact = false) {
     compact ? "账号运行状态" : "全部账号",
     filtered.length
       ? table(
-          ["账号", "类型 / 调度", "运行状态", "ChatGPT BYOK", "Kilo 余额", "代理", "操作"],
+          ["账号", "类型 / 调度", "运行状态", "ChatGPT BYOK", "ChatGPT 额度 / Kilo 余额", "代理", "操作"],
           accountRows(filtered),
         )
       : empty(
@@ -418,7 +436,7 @@ function settingsView() {
     return section("网关配置", empty("设置不可用", "管理 API 尚未返回配置。"));
   const settings = s.settings || s;
   const numberField = (name, label, min, max) => `<label>${esc(label)}<input type="number" name="${name}" value="${esc(settings[name] ?? "")}" min="${min}" max="${max}" step="1" required></label>`;
-  const editor = settings.editable ? `<form id="settings-form" class="description form"><div class="note">默认读取环境配置。保存后仅回写 .env 中对应的运行参数，并立即用于新请求；已有请求不中断。密钥和账号凭据不在此处修改。</div><label>默认模型<input name="defaultModel" value="${esc(settings.defaultModel || "")}" maxlength="200" required autocomplete="off"></label><div class="settings-grid">${numberField("maxConcurrent", "全局最大并发请求数", 1, 256)}${numberField("timeoutMs", "请求超时（毫秒）", 1000, 1800000)}${numberField("autoCompactionThreshold", "网关自动摘要阈值（0 关闭）", 0, 2000000)}${numberField("retainMessages", "压缩后保留消息数", 1, 1000)}${numberField("maxRunningRuntimes", "最多运行账号容器数", 1, 64)}${numberField("accountImportLimit", "单次账号导入上限", 1, 500)}</div><div class="note"><strong>并发范围：所有账号共享</strong><p>对外对话、压缩摘要和管理页模型验证共同受限，不是每个账号各有一份；额度查询不计入模型并发。</p><strong>这是网关摘要策略，不是 Kilo 原生压缩参数</strong><p>0 表示关闭网关自动摘要，显式 compact 接口仍可使用。阈值采用序列化 UTF-8 字节加固定开销的保守估算，不是精确 tokenizer。</p><p>当前桥接按请求建立隔离会话，外部完整历史由插件注入，Kilo 原生自动压缩与 prune 均关闭，避免双重摘要或额外续写。长历史未主动压缩时仍可能达到上游上下文上限。</p></div><p class="hint">降低并发或容器上限不会终止已运行任务。默认模型必须属于“模型列表”中已启用的模型。</p><p id="settings-error" class="inline-error" role="alert"></p><button type="submit" class="primary">保存并应用</button>${state.settingsSavedAt ? `<p class="hint" role="status">已回写 .env · ${esc(date(state.settingsSavedAt))}</p>` : ""}</form>` : '<div class="description hint">当前服务端尚未提供设置写入能力。</div>';
+  const editor = settings.editable ? `<form id="settings-form" class="description form"><div class="note">默认读取环境配置。保存后仅回写 .env 中对应的运行参数，并立即用于新请求；已有请求不中断。密钥和账号凭据不在此处修改。</div><label>默认模型<input name="defaultModel" value="${esc(settings.defaultModel || "")}" maxlength="200" required autocomplete="off"></label><div class="settings-grid">${numberField("maxConcurrent", "全局最大并发请求数", 1, 256)}${numberField("timeoutMs", "请求超时（毫秒）", 1000, 1800000)}${numberField("autoCompactionThreshold", "网关自动摘要阈值（默认 800000，0 关闭）", 0, 2000000)}${numberField("retainMessages", "压缩后保留消息数", 1, 1000)}${numberField("maxRunningRuntimes", "最多运行账号容器数", 1, 64)}${numberField("accountImportLimit", "单次账号导入上限", 1, 500)}</div><div class="note"><strong>并发范围：所有账号共享</strong><p>对外对话、压缩摘要和管理页模型验证共同受限，不是每个账号各有一份；额度查询不计入模型并发。</p><strong>这是网关摘要策略，不是 Kilo 原生压缩参数</strong><p>0 表示关闭网关自动摘要，显式 compact 接口仍可使用。阈值采用序列化 UTF-8 字节加固定开销的保守估算，不是精确 tokenizer；默认 800000 约相当于 20 万～40 万真实 tokens。</p><p>当前桥接按请求建立隔离会话，外部完整历史由插件注入，Kilo 原生自动压缩与 prune 均关闭，避免双重摘要或额外续写。长历史未主动压缩时仍可能达到上游上下文上限。</p></div><p class="hint">降低并发或容器上限不会终止已运行任务。默认模型必须属于“模型列表”中已启用的模型。</p><p id="settings-error" class="inline-error" role="alert"></p><button type="submit" class="primary">保存并应用</button>${state.settingsSavedAt ? `<p class="hint" role="status">已回写 .env · ${esc(date(state.settingsSavedAt))}</p>` : ""}</form>` : '<div class="description hint">当前服务端尚未提供设置写入能力。</div>';
   const keyDisplay = `<div class="kv"><dt>业务 API Key</dt><dd><code id="business-api-key" class="api-key-value">${esc(settings.apiKeyMasked || "未配置")}</code><div class="actions">${button("显示", "reveal-api-key", "", "small")}${button("复制", "copy-api-key", "", "small")}</div></dd></div>`;
   return `<div class="split"><div>${section("客户端接入", `<div class="description"><p>在支持 OpenAI 协议的客户端中填入下方 Base URL，选择默认模型，并使用业务 API Key。</p><dl>${kv("Base URL", settings.baseURL)}${kv("默认模型", settings.defaultModel)}${keyDisplay}${kv("API Key 来源", ".env → KILO2API_API_KEY")}</dl><p class="hint">默认掩码回显，显示或复制需管理权限并记录审计；完整密钥不写入浏览器存储。此页面不更改监听端口或密钥。</p></div>`)}${section("请求示例", `<div class="description"><pre class="mono">${esc(`POST ${settings.baseURL || "<Base URL>"}/chat/completions\nAuthorization: Bearer <KILO2API_API_KEY>\nContent-Type: application/json\n\n${JSON.stringify({ model: settings.defaultModel || "<defaultModel>", messages: [{ role: "user", content: "你好" }] }, null, 2)}`)}</pre></div>`)}</div><div>${section("运行配置", editor)}</div></div>`;
 }
@@ -672,7 +690,7 @@ function detail(account) {
   const q = account.quota;
   modal(
     account.name || account.id,
-    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
+    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("ChatGPT 账号", q?.chatgpt?.email)}${kv("ChatGPT 绑定时间", date(q?.chatgpt?.connectedAt))}${kv("ChatGPT 额度", chatgptLimit(q) ? `已用尽，${date(chatgptLimit(q).until)} 前暂停调度` : q?.chatgpt?.state === "connected" ? "未触发套餐上限（剩余量请到 chatgpt.com/settings/usage 查看）" : null)}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
   );
   const verify = document.createElement("button");
   verify.type = "button";

@@ -58,7 +58,10 @@ export function readConfig(env = process.env) {
     maxBody: integer("KILO2API_MAX_BODY_BYTES", 4 * 1024 * 1024),
     maxConcurrent: integer("KILO2API_MAX_CONCURRENT", 4, 1, 256),
     timeoutMs: integer("KILO2API_TIMEOUT_MS", 300_000, 1000, 1_800_000),
-    thresholdTokens: integer("KILO2API_COMPACTION_THRESHOLD_TOKENS", 0, 0, 2_000_000),
+    // Default 800000 (UTF-8 bytes, roughly 200k-400k real tokens): well before the
+    // ~1.02M-token point where Kilo's own auto-compaction would trigger, to keep
+    // every re-sent history (and ChatGPT plan usage) bounded. Needs a compaction key.
+    thresholdTokens: integer("KILO2API_COMPACTION_THRESHOLD_TOKENS", env.KILO2API_COMPACTION_KEY ? 800_000 : 0, 0, 2_000_000),
     retainMessages: integer("KILO2API_COMPACTION_RETAIN_MESSAGES", 6, 1, 1000),
     maxRunningRuntimes: integer("KILO2API_MAX_RUNNING_RUNTIMES", 8, 1, 64),
     accountImportLimit: integer("KILO2API_IMPORT_MAX_ACCOUNTS", 500, 1, 500),

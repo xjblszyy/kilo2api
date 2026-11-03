@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createQuotaClient, parseByokModels, requestUpstream, tokenOf } from "./quota.mjs"
+import { createQuotaClient, parseByokModels, parseChatGptStatus, requestUpstream, tokenOf } from "./quota.mjs"
 
 const auth = { type: "api", key: "secret-kilo-key" }
 const models = { data: [
@@ -28,6 +28,7 @@ test("query reports profile, balance and BYOK state without leaking secrets", as
     seen.push({ url, token, organizationId })
     if (url.endsWith("/profile")) return { status: 200, data: { user: { email: "me@example.com" }, secret: "PRIVATE" } }
     if (url.endsWith("/balance")) return { status: 200, data: { balance: 3.5 } }
+    if (url.includes("/trpc/openAiChatGpt.status")) return { status: 200, data: { result: { data: { state: "connected", email: "gpt@example.com", subject: "PRIVATE-SUBJECT", connectedAt: "2026-11-03T10:45:24.192Z" } } } }
     return { status: 200, data: models }
   } })
   const value = await client.query({ auth, proxy: "http://127.0.0.1:1" })
@@ -35,10 +36,24 @@ test("query reports profile, balance and BYOK state without leaking secrets", as
   assert.equal(value.email, "me@example.com")
   assert.equal(value.balance, 3.5)
   assert.deepEqual(value.byok, { connected: true, models: ["gpt-6.1-sol"] })
+  assert.deepEqual(value.chatgpt, { state: "connected", email: "gpt@example.com", connectedAt: "2026-11-03T10:45:24.192Z", usageLimit: null })
   assert.deepEqual(value.errors, [])
+  assert.ok(seen.some((s) => s.url === "https://api.kilo.ai/api/trpc/openAiChatGpt.status?input=" + encodeURIComponent('{"json":{}}')))
   assert.ok(seen.every((s) => s.token === "secret-kilo-key" && !s.organizationId))
   assert.ok(seen.some((s) => s.url === "https://ai-gateway.kilo.ai/api/v1/models"))
   assert.doesNotMatch(JSON.stringify(value), /PRIVATE|secret-kilo-key/)
+})
+
+test("ChatGPT status keeps state, identity and recorded plan limit only", () => {
+  assert.equal(parseChatGptStatus({ result: { data: { state: "weird" } } }), null)
+  assert.equal(parseChatGptStatus(null), null)
+  assert.deepEqual(parseChatGptStatus({ result: { data: { json: { state: "connected", usageLimit: { reachedAt: "2026-11-03T10:00:00Z", resetsAt: null, code: "usage_limit_reached" } } } } }).usageLimit, { reachedAt: "2026-11-03T10:00:00.000Z", resetsAt: null, code: "usage_limit_reached" })
+  assert.equal(parseChatGptStatus({ result: { data: { state: "error", errorMessage: "reconnect" } } }).errorMessage, "reconnect")
+})
+
+test("a ChatGPT connection in error state is not BYOK-ready even if models are tagged", async () => {
+  const client = createQuotaClient({ request: async ({ url }) => url.includes("/trpc/") ? { status: 200, data: { result: { data: { state: "error" } } } } : { status: 200, data: url.endsWith("/models") ? models : {} } })
+  assert.equal((await client.query({ auth })).byok.connected, false)
 })
 
 test("org-scoped logins check that org's model tags", async () => {

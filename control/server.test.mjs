@@ -136,3 +136,10 @@ test("public model list and cold config respect the global allowlist including e
   assert.equal(readConfig({ ...env, KILO2API_ALLOWED_MODELS: undefined }).allowedModels, null)
   assert.throws(() => readConfig({ ...env, KILO2API_ALLOWED_MODELS: "not-json" }), /KILO2API_ALLOWED_MODELS/)
 })
+
+test("automatic compaction defaults to 800000 only when a compaction key exists", () => {
+  const env = { KILO2API_API_KEY: "public", KILO2API_INTERNAL_TOKEN: "internal", KILO_SERVER_PASSWORD: "pw" }
+  assert.equal(readConfig(env).thresholdTokens, 0)
+  assert.equal(readConfig({ ...env, KILO2API_COMPACTION_KEY: "k".repeat(32) }).thresholdTokens, 800000)
+  assert.equal(readConfig({ ...env, KILO2API_COMPACTION_KEY: "k".repeat(32), KILO2API_COMPACTION_THRESHOLD_TOKENS: "0" }).thresholdTokens, 0)
+})

@@ -49,16 +49,25 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     // there is no gateway flag to forbid that. Refuse accounts whose last check
     // shows no ChatGPT link, or that cannot serve this model through it.
     const byokReady = (account) => account.quota?.provider !== "kilo" || !account.quota.byok || (account.quota.byok.connected && account.quota.byok.models.includes(model))
+    // Kilo passes a ChatGPT plan-limit 429 through and records it; skip such
+    // accounts until OpenAI's reset time (or Kilo's 5-hour notice window).
+    const chatgptLimited = (account) => {
+      const limit = account.quota?.chatgpt?.usageLimit
+      if (!limit) return false
+      const until = limit.resetsAt ? Date.parse(limit.resetsAt) : Date.parse(limit.reachedAt) + 5 * 3600_000
+      return Number.isFinite(until) && until > Date.now()
+    }
     const available = (account) => account.enabled && ["ready", "imported", "legacy"].includes(account.authState) && !locks.has(account.id) && !(runtimes.busy(account.id) && !(runtimes.status(account.id).active > 0))
     if (id) {
       if (hidden.has(id)) throw failure(404, "account_not_found", "account not found")
       const account = store.getAccount(id)
       if (!available(account)) throw failure(409, "account_unavailable", "the pinned account is disabled, busy or not authorized")
       if (!turn.quotaProbe && (account.quota?.allowed === false || account.quota?.limitReached === true)) throw failure(429, "account_rate_limited", "the pinned account is quota limited; refresh its quota before retrying")
+      if (!turn.quotaProbe && chatgptLimited(account)) throw failure(429, "chatgpt_usage_limit", "该账号绑定的 ChatGPT 套餐额度已用尽，请等待重置")
       if (!byokReady(account)) throw failure(409, "byok_unavailable", "该账号未绑定 ChatGPT BYOK，或该模型不能经 BYOK 提供；为避免消耗 Kilo 余额已拒绝")
       return { ...turn, accountId: account.id }
     }
-    const accounts = visible().filter((account) => available(account) && byokReady(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
+    const accounts = visible().filter((account) => available(account) && byokReady(account) && !chatgptLimited(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
     accounts.sort((a, b) => (live.get(a.id) ?? 0) - (live.get(b.id) ?? 0) || (lastUsed.get(a.id) ?? 0) - (lastUsed.get(b.id) ?? 0))
     if (!accounts.length) throw failure(503, "no_available_account", "no enabled authorized account is available")
     return { ...turn, accountId: accounts[0].id }

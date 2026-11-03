@@ -273,3 +273,15 @@ test("hidden accounts are invisible, unaddressable and never scheduled", async (
   for (let i = 0; i < 3; i++) assert.equal(plane.selectAccount({ model: "test" }).accountId, real.id)
   assert.throws(() => plane.selectAccount({ model: "test" }, shared.id), (err) => err.status === 404)
 })
+
+test("accounts whose ChatGPT plan limit is recorded are skipped until reset", async (t) => {
+  const { plane, store } = fixture(t)
+  const quota = (usageLimit) => ({ provider: "kilo", byok: { connected: true, models: ["test"] }, chatgpt: { state: "connected", usageLimit }, errors: [] })
+  const limited = store.createAccount({ name: "limited", authState: "ready" })
+  store.updateAccount(limited.id, { quota: quota({ reachedAt: new Date().toISOString(), resetsAt: new Date(Date.now() + 3600_000).toISOString() }) })
+  const recovered = store.createAccount({ name: "recovered", authState: "ready" })
+  store.updateAccount(recovered.id, { quota: quota({ reachedAt: new Date(Date.now() - 6 * 3600_000).toISOString(), resetsAt: null }) })
+  for (let i = 0; i < 3; i++) assert.equal(plane.selectAccount({ model: "test" }).accountId, recovered.id)
+  assert.throws(() => plane.selectAccount({ model: "test" }, limited.id), (err) => err.code === "chatgpt_usage_limit")
+  assert.equal(plane.selectAccount({ model: "test", quotaProbe: true }, limited.id).accountId, limited.id)
+})

@@ -39,7 +39,7 @@ try {
   await page.getByRole("button", { name: "查询状态", exact: true }).first().click()
   await expect(page.locator("table").first()).toContainText("BYOK 已绑定")
   await expect(page.locator("table").first()).toContainText("可用模型 2 个")
-  await expect(page.locator("table").first()).toContainText("Kilo 余额：$12.5")
+  await expect(page.locator("table").first()).toContainText("Kilo 余额 $12.5")
   expect(quotaIntercepted).toBe(1)
   await page.getByRole("button", { name: "管理", exact: true }).first().click()
   await expect(page.getByRole("dialog")).toBeVisible()
