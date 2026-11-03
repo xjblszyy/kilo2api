@@ -285,3 +285,16 @@ test("accounts whose ChatGPT plan limit is recorded are skipped until reset", as
   assert.throws(() => plane.selectAccount({ model: "test" }, limited.id), (err) => err.code === "chatgpt_usage_limit")
   assert.equal(plane.selectAccount({ model: "test", quotaProbe: true }, limited.id).accountId, limited.id)
 })
+
+test("usage is paginated newest first with total and clamped page", async (t) => {
+  const { request, store } = fixture(t)
+  for (let i = 1; i <= 25; i++) store.recordUsage({ protocol: "chat", model: `m${i}`, status: "completed" })
+  const first = await request("GET", "/admin/control/usage?page=1&pageSize=10")
+  assert.deepEqual([first.body.total, first.body.page, first.body.pageSize, first.body.pages], [25, 1, 10, 3])
+  assert.deepEqual(first.body.usage.map((u) => u.model).slice(0, 2), ["m25", "m24"])
+  const last = await request("GET", "/admin/control/usage?page=3&pageSize=10")
+  assert.deepEqual(last.body.usage.map((u) => u.model), ["m5", "m4", "m3", "m2", "m1"])
+  assert.equal((await request("GET", "/admin/control/usage?page=99&pageSize=10")).body.page, 3)
+  assert.equal((await request("GET", "/admin/control/usage")).body.pageSize, 20)
+  for (const bad of ["pageSize=0", "pageSize=201", "page=0", "page=x"]) await assert.rejects(request("GET", `/admin/control/usage?${bad}`), (err) => err.status === 400)
+})

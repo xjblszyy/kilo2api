@@ -94,8 +94,9 @@ export function createControlStore(options = {}) {
     if (!found) missing()
     return found
   }
-  function recent(table, value) {
-    return db.prepare(`SELECT data FROM ${table} ORDER BY rowid DESC LIMIT ?`).all(limit(value)).map((r) => JSON.parse(r.data))
+  function recent(table, value, offset = 0) {
+    if (!Number.isSafeInteger(offset) || offset < 0) invalid()
+    return db.prepare(`SELECT data FROM ${table} ORDER BY rowid DESC LIMIT ? OFFSET ?`).all(limit(value), offset).map((r) => JSON.parse(r.data))
   }
   function accountFields(input, base = {}) {
     if (!object(input)) invalid()
@@ -217,10 +218,11 @@ export function createControlStore(options = {}) {
       const accountName = account ? JSON.parse(account.data).name : null
       return append("usage", { accountId, accountName, protocol, model, status, inputTokens: count(inputTokens), outputTokens: count(outputTokens), durationMs: count(durationMs), errorCode })
     },
+    countUsage() { return db.prepare("SELECT COUNT(*) AS count FROM usage").get().count },
     listUsage(options = {}) {
       if (!object(options)) invalid()
       const accounts = new Map(store.listAccounts().map((account) => [account.id, account.name]))
-      return recent("usage", options.limit).map((record) => ({ ...record, accountName: accounts.get(record.accountId) ?? record.accountName ?? (record.accountId ? "已删除账号" : "未关联账号"), accountDeleted: Boolean(record.accountId && !accounts.has(record.accountId)) }))
+      return recent("usage", options.limit, options.offset).map((record) => ({ ...record, accountName: accounts.get(record.accountId) ?? record.accountName ?? (record.accountId ? "已删除账号" : "未关联账号"), accountDeleted: Boolean(record.accountId && !accounts.has(record.accountId)) }))
     },
     overview() {
       const accounts = store.listAccounts()

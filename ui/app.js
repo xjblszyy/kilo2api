@@ -67,9 +67,13 @@ try {
 } catch {
   /* Login explains unavailable session storage. */
 }
+const USAGE_PAGE_SIZES = [10, 20, 50, 100];
 const state = {
   view: "overview",
   data: {},
+  usagePage: 1,
+  // A display preference only (not a secret), so it survives reloads.
+  usagePageSize: USAGE_PAGE_SIZES.includes(Number(localStorage.getItem("relay.usagePageSize"))) ? Number(localStorage.getItem("relay.usagePageSize")) : 20,
   search: "",
   loading: false,
   error: "",
@@ -244,8 +248,12 @@ async function load() {
     usage: ["usage", "audit", "actions"],
     settings: ["settings"],
   }[state.view];
+  // Each entry is a data key; usage is fetched paginated (overview needs only 5).
+  const paths = {
+    usage: state.view === "usage" ? `usage?page=${state.usagePage}&pageSize=${state.usagePageSize}` : "usage?pageSize=5",
+  };
   const results = await Promise.allSettled(
-    required.map((path) => api(path, { signal })),
+    required.map((name) => api(paths[name] ?? name, { signal })),
   );
   if (version !== epoch || !key) return;
   state.data = {};
@@ -258,6 +266,7 @@ async function load() {
   state.loading = false;
   state.error = errors.join("；");
   state.updated = new Date().toISOString();
+  if (state.view === "usage" && Number.isSafeInteger(state.data.usage?.page)) state.usagePage = state.data.usage.page;
   if (state.view === "models") state.modelSelection = new Set((state.data.models?.models ?? []).filter((model) => model.enabled !== false).map((model) => model.id));
   render();
 }
@@ -374,7 +383,12 @@ function accountSection(list, compact = false) {
     list.length,
   );
 }
-function usageSection(list, compact = false) {
+function usagePager(data) {
+  const page = data.page ?? 1, pages = data.pages ?? 1, size = data.pageSize ?? state.usagePageSize;
+  const nav = (label, target, disabled) => `<button type="button" class="small" data-action="usage-page" data-id="${target}" ${disabled ? "disabled" : ""}>${label}</button>`;
+  return `<div class="pager"><span class="hint">共 ${num(data.total)} 条 · 第 ${num(page)} / ${num(pages)} 页</span><div class="actions">${nav("首页", 1, page <= 1)}${nav("上一页", page - 1, page <= 1)}${nav("下一页", page + 1, page >= pages)}${nav("末页", pages, page >= pages)}<label class="page-size">每页<select id="usage-page-size" aria-label="每页条数">${USAGE_PAGE_SIZES.map((n) => `<option value="${n}" ${n === size ? "selected" : ""}>${n}</option>`).join("")}</select>条</label></div></div>`;
+}
+function usageSection(list, compact = false, data = {}) {
   if (!Array.isArray(list))
     return section(
       "调用记录",
@@ -395,8 +409,8 @@ function usageSection(list, compact = false) {
         )
       : empty("暂无调用记录", "网关产生真实调用后，记录会显示在这里。"),
     "",
-    list.length,
-  );
+    compact ? list.length : data.total ?? list.length,
+  ) + (compact || !Number.isSafeInteger(data.total) ? "" : usagePager(data));
 }
 function overview() {
   const o = state.data.overview?.overview || state.data.overview;
@@ -501,7 +515,7 @@ function render() {
         : state.view === "overview"
           ? button("添加账号", "create", "", "primary", "plus")
           : "";
-  main.innerHTML = `<div class="page-head"><div><div class="eyebrow" style="margin-bottom:10px">CONTROL PLANE / ${state.view.toUpperCase()}</div><h1>${views[state.view]}</h1><p>${descriptions[state.view]}</p></div><div class="actions">${button("刷新", "refresh", "", "", "refresh")}${extra}</div></div>${state.error ? `<div class="error-panel" role="alert"><span>${esc(state.error)}</span>${button("重试", "refresh", "", "small")}</div>` : ""}${state.loading ? '<div class="loading" role="status"><span class="spinner"></span>正在读取工作空间数据…</div>' : state.view === "overview" ? overview() : state.view === "accounts" ? accountSection(accounts()) : state.view === "models" ? modelsView() : state.view === "proxies" ? proxyView() : state.view === "usage" ? usageSection(state.data.usage?.usage) + auditView() : settingsView()}<footer class="footer"><span>RELAY / Kilo control · 私有工作空间</span><span>${state.loading ? "正在同步" : `最近读取 ${esc(date(state.updated))}`} · 仅显示 API 实际返回数据</span></footer>`;
+  main.innerHTML = `<div class="page-head"><div><div class="eyebrow" style="margin-bottom:10px">CONTROL PLANE / ${state.view.toUpperCase()}</div><h1>${views[state.view]}</h1><p>${descriptions[state.view]}</p></div><div class="actions">${button("刷新", "refresh", "", "", "refresh")}${extra}</div></div>${state.error ? `<div class="error-panel" role="alert"><span>${esc(state.error)}</span>${button("重试", "refresh", "", "small")}</div>` : ""}${state.loading ? '<div class="loading" role="status"><span class="spinner"></span>正在读取工作空间数据…</div>' : state.view === "overview" ? overview() : state.view === "accounts" ? accountSection(accounts()) : state.view === "models" ? modelsView() : state.view === "proxies" ? proxyView() : state.view === "usage" ? usageSection(state.data.usage?.usage, false, state.data.usage ?? {}) + auditView() : settingsView()}<footer class="footer"><span>RELAY / Kilo control · 私有工作空间</span><span>${state.loading ? "正在同步" : `最近读取 ${esc(date(state.updated))}`} · 仅显示 API 实际返回数据</span></footer>`;
   main.querySelector("#settings-form")?.addEventListener("submit", saveSettings);
 }
 function proxySelector(selected) {
@@ -913,6 +927,10 @@ async function action(name, id, target) {
     case "refresh":
       await load();
       break;
+    case "usage-page":
+      state.usagePage = Math.max(1, Number(id) || 1);
+      await load();
+      break;
     case "all-accounts":
       await navigate("accounts");
       break;
@@ -1135,6 +1153,7 @@ async function navigate(view) {
   closeModal();
   state.view = view;
   state.data = {};
+  if (view === "usage") state.usagePage = 1;
   state.search = "";
   state.error = "";
   shell();
@@ -1158,6 +1177,15 @@ document.addEventListener("click", async (event) => {
   } finally {
     target.disabled = false;
   }
+});
+document.addEventListener("change", async (event) => {
+  if (event.target.id !== "usage-page-size") return;
+  const size = Number(event.target.value);
+  if (!USAGE_PAGE_SIZES.includes(size)) return;
+  state.usagePageSize = size;
+  state.usagePage = 1;
+  localStorage.setItem("relay.usagePageSize", String(size));
+  await load();
 });
 document.addEventListener("input", (event) => {
   if (event.target.id !== "search") return;

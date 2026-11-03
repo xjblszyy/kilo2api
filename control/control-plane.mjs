@@ -127,7 +127,19 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     }
     if (method === "GET" && path === `${root}/accounts`) return sendJSON(res, 200, { accounts: visible().map(accountView) })
     if (method === "GET" && path === `${root}/proxies`) return sendJSON(res, 200, { proxies: store.listProxies() })
-    if (method === "GET" && path === `${root}/usage`) return sendJSON(res, 200, { usage: store.listUsage() })
+    if (method === "GET" && path === `${root}/usage`) {
+      const int = (name, fallback, max) => {
+        const raw = url.searchParams.get(name)
+        if (raw === null || raw === "") return fallback
+        const value = Number(raw)
+        if (!Number.isSafeInteger(value) || value < 1 || value > max) throw new RequestError(`${name} must be an integer between 1 and ${max}`)
+        return value
+      }
+      const pageSize = int("pageSize", 20, 200), total = store.countUsage()
+      const pages = Math.max(1, Math.ceil(total / pageSize))
+      const page = Math.min(int("page", 1, 1_000_000), pages)
+      return sendJSON(res, 200, { usage: store.listUsage({ limit: pageSize, offset: (page - 1) * pageSize }), total, page, pageSize, pages })
+    }
     if (method === "GET" && path === `${root}/audit`) return sendJSON(res, 200, { audit: store.listAudit() })
     if (method === "GET" && path === `${root}/actions`) return sendJSON(res, 200, { actions: store.listActions() })
     const acknowledgement = path.match(/^\/admin\/control\/actions\/([\w-]+)\/acknowledge$/)
