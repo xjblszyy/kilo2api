@@ -15,7 +15,7 @@ HOST   = $(call envget,HOST,127.0.0.1)
 SERVICE := kilo2api
 
 .DEFAULT_GOAL := help
-.PHONY: help check setup env deps vendor image runtime-up runtime-down up down start stop restart status logs health test deploy install-systemd uninstall-systemd
+.PHONY: container-up container-down container-restart container-logs container-deploy help check setup env deps vendor image runtime-up runtime-down up down start stop restart status logs health test deploy install-systemd uninstall-systemd
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk -F':.*?## ' '{printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -90,6 +90,25 @@ deploy: ## git pull, refresh deps/image, restart everything
 	git pull --ff-only
 	npm ci
 	$(MAKE) vendor image runtime-up restart
+
+container-up: ## Run runtime + control API both as containers (alternative to start/systemd)
+	@test -f .env || { echo ".env missing; run make env"; exit 1; }
+	@mkdir -p runtime-data/kilo
+	KILO2API_ROOT=$(CURDIR) docker compose --profile control up -d --build
+
+container-down: ## Stop the containerized control API and runtime
+	KILO2API_ROOT=$(CURDIR) docker compose --profile control down
+
+container-restart: ## Restart the containerized control API (account runtimes are recreated on demand)
+	KILO2API_ROOT=$(CURDIR) docker compose --profile control restart control
+
+container-logs: ## Follow the containerized control API log
+	docker logs -f --tail 100 kilo2api-control
+
+container-deploy: ## git pull, rebuild images, restart containers
+	git pull --ff-only
+	$(MAKE) vendor
+	KILO2API_ROOT=$(CURDIR) docker compose --profile control up -d --build
 
 install-systemd: ## Install a systemd unit for the control API (needs sudo)
 	@test -f .env || { echo ".env missing; run make env"; exit 1; }

@@ -126,6 +126,8 @@ make up        # 启动共享 runtime 容器 + 后台启动 control API（pid/�
 make status    # 进程与容器状态；make logs 跟踪日志；make health 检查 runtime 连通
 ```
 
+**容器方式（可选）：** `make container-up` 会把 control API 也作为容器运行（`deploy/control/Dockerfile`）。它使用 host 网络，挂载 `/var/run/docker.sock` 来创建账号 runtime，并把仓库按宿主机原路径挂载，保证账号目录的 bind mount 能被宿主机 Docker 正确解析。更新用 `make container-deploy`，日志用 `make container-logs`。宿主机不需要安装 Node。注意：挂载 Docker socket 等同授予该容器宿主机 root 权限。两种方式二选一，不要和 `make start` 或 systemd 同时运行。
+
 更新代码：`make deploy`（`git pull --ff-only` → `npm ci` → 重建镜像 → 重启）。需要开机自启时执行 `make install-systemd`，之后改用 `sudo systemctl restart kilo2api` / `journalctl -u kilo2api -f`，不要再混用 `make start/stop`。
 
 管理密钥写在 `control-data/admin-key`。`control-data/`、`runtime-data/` 和 `.env` 是全部运行状态（含凭据），不入库，迁移或备份时要一起处理。

@@ -23,3 +23,23 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
+
+  # Control API in a container (optional; `make container-up`). Host networking
+  # keeps 127.0.0.1 runtime ports and the HOST/PORT in .env meaningful; the
+  # Docker socket lets it create per-account runtimes; the repo is mounted at
+  # its host path so runtime bind mounts resolve on the host.
+  control:
+    profiles: ["control"]
+    build: ./deploy/control
+    image: kilo2api-control:latest
+    container_name: kilo2api-control
+    network_mode: host
+    working_dir: ${KILO2API_ROOT:?run via make container-up}
+    volumes:
+      - ${KILO2API_ROOT}:${KILO2API_ROOT}
+      - /var/run/docker.sock:/var/run/docker.sock
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    depends_on:
+      - kilo-runtime
+    restart: unless-stopped
