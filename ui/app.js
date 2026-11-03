@@ -563,6 +563,25 @@ function extractHTML(text) {
   const bare = text.match(/<!doctype html[\s\S]*<\/html>|<html[\s>][\s\S]*<\/html>|<svg[\s>][\s\S]*<\/svg>/i);
   return bare ? bare[0] : "";
 }
+// srcdoc would inherit the console's strict CSP and block the page's inline
+// scripts, so load a dedicated preview page (own CSP, sandboxed, opaque origin)
+// and hand it the HTML once it reports ready.
+function renderPreview(form, html) {
+  const old = form.querySelector("#verify-preview iframe");
+  if (!old) return;
+  const frame = document.createElement("iframe");
+  frame.title = "HTML 渲染预览";
+  frame.setAttribute("sandbox", "allow-scripts");
+  old.replaceWith(frame);
+  if (!html) return;
+  const onReady = (event) => {
+    if (event.source !== frame.contentWindow || event.data?.kilo2apiPreviewReady !== true) return;
+    removeEventListener("message", onReady);
+    frame.contentWindow.postMessage({ kilo2apiPreview: html }, "*");
+  };
+  addEventListener("message", onReady);
+  frame.src = "/console/preview.html";
+}
 function verificationPanel(account) {
   const ms = (value) => typeof value === "number" && Number.isFinite(value) ? value < 1000 ? `${Math.round(value)} ms` : `${(value / 1000).toFixed(2)} s` : "未上报";
   const chosenModel = (form) => form.elements.model.value === "__custom__" ? form.elements.customModel.value.trim() : form.elements.model.value;
@@ -580,7 +599,7 @@ function verificationPanel(account) {
       output.textContent = "等待模型响应…";
       metrics.replaceChildren();
       form.querySelector("#verify-preview").hidden = true;
-      form.querySelector("#verify-preview iframe").srcdoc = "";
+      renderPreview(form, "");
       elapsed.textContent = "0 ms";
       clearInterval(ticker);
       ticker = setInterval(() => { elapsed.textContent = `已等待 ${ms(performance.now() - started)}`; }, 200);
@@ -589,9 +608,9 @@ function verificationPanel(account) {
         elapsed.textContent = `往返 ${ms(performance.now() - started)}`;
         metrics.innerHTML = `<dl>${kv("实际模型", data.model || chosenModel(form))}${kv("总耗时（服务端）", ms(data.durationMs))}${kv("首个文本片段", ms(data.firstTokenMs))}${kv("输入 / 输出 Tokens", `${num(data.usage?.inputTokens)} / ${num(data.usage?.outputTokens)}`)}${kv("总 Tokens / 推理 Tokens", `${num(data.usage?.totalTokens)} / ${num(data.usage?.reasoningTokens)}`)}${kv("缓存读取 / 写入 Tokens", `${num(data.usage?.cacheReadTokens)} / ${num(data.usage?.cacheWriteTokens)}`)}${kv("结束原因", data.finishReason ?? (failed ? "请求失败" : "未上报"))}</dl>`;
         output.textContent = data.outputText || (failed ? data.error?.message || "请求失败，未收到文本响应。" : "模型未返回文本内容。");
-        const html = extractHTML(data.outputText), preview = form.querySelector("#verify-preview");
-        preview.hidden = !html;
-        preview.querySelector("iframe").srcdoc = html || "";
+        const html = extractHTML(data.outputText);
+        form.querySelector("#verify-preview").hidden = !html;
+        renderPreview(form, html);
       };
       try {
         const data = await api(`${accountPath(account.id)}/verify`, { method: "POST", body: { confirm: true, model: chosenModel(form), prompt: form.elements.prompt.value }, signal });

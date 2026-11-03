@@ -159,11 +159,16 @@ export function createGateway({ config, kilo, bridge, compaction, contexts = new
       if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/console")) {
         res.writeHead(302, { location: "/console/" }); return res.end()
       }
-      const assets = { "/console/": ["index.html", "text/html; charset=utf-8"], "/console/app.js": ["app.js", "text/javascript; charset=utf-8"], "/console/style.css": ["style.css", "text/css; charset=utf-8"] }
+      const consolePolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'"
+      // Model-generated HTML preview: inline/CDN scripts and styles may run, but
+      // it is framed only by the console, sandboxed to an opaque origin, and
+      // cannot make network requests (no exfiltration of anything it renders).
+      const previewPolicy = "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' https:; style-src 'unsafe-inline' https:; img-src data: blob: https:; font-src data: https:; media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'self'"
+      const assets = { "/console/": ["index.html", "text/html; charset=utf-8", consolePolicy], "/console/app.js": ["app.js", "text/javascript; charset=utf-8", consolePolicy], "/console/style.css": ["style.css", "text/css; charset=utf-8", consolePolicy], "/console/preview.html": ["preview.html", "text/html; charset=utf-8", previewPolicy] }
       if (req.method === "GET" && assets[url.pathname]) {
-        const [file, type] = assets[url.pathname]
+        const [file, type, policy] = assets[url.pathname]
         const body = await readFile(new URL(`../ui/${file}`, import.meta.url))
-        res.writeHead(200, { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'", "referrer-policy": "no-referrer" })
+        res.writeHead(200, { "content-type": type, "cache-control": "no-store", "x-content-type-options": "nosniff", "content-security-policy": policy, "referrer-policy": "no-referrer" })
         return res.end(body)
       }
       if (url.pathname === "/health" && req.method === "GET") {

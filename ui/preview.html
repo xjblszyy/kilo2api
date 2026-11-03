@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<script>
+  // Loaded only inside the console's sandboxed iframe (opaque origin, no access
+  // to the console). Renders model-generated HTML handed over by the parent.
+  addEventListener("message", (event) => {
+    if (event.source !== parent || typeof event.data?.kilo2apiPreview !== "string") return;
+    document.open();
+    document.write(event.data.kilo2apiPreview);
+    document.close();
+  }, { once: true });
+  parent.postMessage({ kilo2apiPreviewReady: true }, "*");
+</script>
+</body>
+</html>
