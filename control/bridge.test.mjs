@@ -138,18 +138,33 @@ test("events arriving as iteration resumes cannot lose the wakeup", { timeout: 1
   }
 })
 
-test("first tool call still ends turn; additional calls are not supported", { timeout: 1000 }, async () => {
+test("every call of a tool step is returned and the step finish ends the turn with usage", { timeout: 1000 }, async () => {
   const bridge = fixture()
   const iterator = bridge.runTurn({ ...turn, tools: [{ name: "lookup" }] })
   const first = iterator.next()
   await new Promise((resolve) => setTimeout(resolve, 10))
-  const event = { type: "message.part.updated", properties: { part: { id: "p", type: "tool", callID: "one", tool: bridge.toolName(), state: { status: "running", input: { x: 1 } } } } }
-  bridge.emit(event)
-  bridge.emit({ ...event, properties: { part: { ...event.properties.part, callID: "two" } } })
-  assert.equal((await first).value.type, "tool_call")
-  assert.equal((await iterator.next()).value.finish, "tool_calls")
-  assert.equal((await iterator.next()).done, true)
+  const part = (callID, status) => ({ type: "message.part.updated", properties: { part: { id: `p-${callID}`, messageID: "a1", type: "tool", callID, tool: bridge.toolName(), state: { status, input: { q: callID } } } } })
+  bridge.emit(part("one", "pending"))
+  bridge.emit(part("one", "running"))
+  bridge.emit(part("two", "pending"))
+  bridge.emit(part("two", "completed"))
+  bridge.emit(part("one", "completed"))
+  const usage = { input: 120, output: 30, reasoning: 5, cache: { read: 0, write: 0 } }
+  bridge.emit({ type: "message.updated", properties: { info: { id: "a1", role: "assistant", finish: "tool-calls", tokens: usage, time: { created: 1, completed: 2 } } } })
+  const events = [(await first).value]
+  for (let next = await iterator.next(); !next.done; next = await iterator.next()) events.push(next.value)
+  assert.deepEqual(events.map((e) => e.type === "tool_call" ? `${e.type}:${e.id}:${e.arguments}` : e.type), ['tool_call:one:{"q":"one"}', 'tool_call:two:{"q":"two"}', "done"])
+  assert.deepEqual(events.at(-1), { type: "done", finish: "tool_calls", usage })
   assert.ok(bridge.order.indexOf("/session/s/abort") < bridge.order.indexOf("release"))
+})
+
+test("a tool step finish without any call is a protocol error", { timeout: 1000 }, async () => {
+  const bridge = fixture()
+  const iterator = bridge.runTurn({ ...turn, tools: [{ name: "lookup" }] })
+  const first = iterator.next()
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  bridge.emit({ type: "message.updated", properties: { info: { id: "a1", role: "assistant", finish: "tool-calls", time: { completed: 2 } } } })
+  assert.equal((await first).value.code, "runtime_protocol_error")
 })
 
 test("truncated finish is preserved and idle alone cannot mean success", async () => {

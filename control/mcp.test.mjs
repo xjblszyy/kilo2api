@@ -8,13 +8,12 @@ test("reject sanitized collisions and names exceeding the prefixed limit", () =>
   assert.throws(() => mcp.register("c123456", [{ name: "x".repeat(57) }]), /length|long/i)
 })
 
-test("release unblocks pending calls and is idempotent", async () => {
+test("tool calls are answered at once so the model step can finish; release is idempotent", async () => {
   const mcp = createMcp()
   const release = mcp.register("c123456", [{ name: "lookup" }])
-  const pending = mcp.handle("c123456", { id: 1, method: "tools/call" })
+  assert.equal((await mcp.handle("c123456", { id: 1, method: "tools/call" })).result.isError, true)
   release()
   release()
-  assert.equal((await pending).result.isError, true)
   assert.deepEqual((await mcp.handle("c123456", { id: 2, method: "tools/list" })).result.tools, [])
   mcp.register("c123456", [{ name: "replacement" }])
   release()

@@ -156,7 +156,7 @@ export function outputFormatInstruction(body) {
 }
 
 function generationOf(body) {
-  const generation = {}
+  const generation = { parallelToolCalls: body.parallel_tool_calls !== false }
   const effort = body.reasoning?.effort ?? body.reasoning_effort
   if (effort !== undefined) {
     if (!["none", "minimal", "low", "medium", "high", "xhigh"].includes(effort)) throw new RequestError("unsupported reasoning effort")

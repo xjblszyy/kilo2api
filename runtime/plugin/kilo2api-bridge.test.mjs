@@ -52,3 +52,24 @@ test("bridge plugin turns images into user file parts and tool-result attachment
     delete process.env.KILO2API_INTERNAL_TOKEN
   }
 })
+
+test("bridge plugin allows parallel calls on request and refuses any follow-up step", async () => {
+  const original = globalThis.fetch
+  process.env.KILO2API_CONTROL_URL = "http://control.test"
+  process.env.KILO2API_INTERNAL_TOKEN = "test"
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ history: [{ role: "user", text: "q" }], generation: { parallelToolCalls: true } }))
+    const { Kilo2ApiBridge } = await import("./kilo2api-bridge.js")
+    const hooks = await Kilo2ApiBridge()
+    const params = { options: {} }
+    await hooks["chat.params"]({ sessionID: "s" }, params)
+    assert.equal(params.options.parallelToolCalls, true)
+    const user = { info: { id: "m", sessionID: "s", role: "user" }, parts: [] }
+    await hooks["experimental.chat.messages.transform"]({}, { messages: [user] })
+    await assert.rejects(hooks["experimental.chat.messages.transform"]({}, { messages: [user, { info: { id: "a", sessionID: "s", role: "assistant" }, parts: [] }] }), /turn complete/)
+  } finally {
+    globalThis.fetch = original
+    delete process.env.KILO2API_CONTROL_URL
+    delete process.env.KILO2API_INTERNAL_TOKEN
+  }
+})

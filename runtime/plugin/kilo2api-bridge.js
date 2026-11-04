@@ -93,6 +93,10 @@ export const Kilo2ApiBridge = async () => ({
   "experimental.chat.messages.transform": async (_input, output) => {
     const template = output.messages.find((m) => m.info.role === "user")
     if (!template) return
+    // A bridge turn is exactly one model step. After a tool step Kilo would
+    // continue with placeholder tool results; stop before any request is sent.
+    if (output.messages.some((m) => m.info.role === "assistant"))
+      throw new Error("kilo2api: turn complete; tool calls are executed by the client")
     const ctx = await lookup(template.info.sessionID)
     if (!ctx) return
     output.messages.splice(0, output.messages.length, ...build(ctx.history, template))
@@ -100,7 +104,7 @@ export const Kilo2ApiBridge = async () => ({
   "chat.params": async (input, output) => {
     const ctx = await lookup(input.sessionID)
     if (!ctx) return
-    output.options.parallelToolCalls = false
+    output.options.parallelToolCalls = ctx.generation?.parallelToolCalls === true
     if (ctx.generation?.reasoningEffort !== undefined) output.options.reasoningEffort = ctx.generation.reasoningEffort
     if (ctx.generation?.maxOutputTokens !== undefined) output.maxOutputTokens = ctx.generation.maxOutputTokens
     if (ctx.conversationID) output.options.promptCacheKey = ctx.conversationID

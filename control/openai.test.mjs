@@ -41,8 +41,10 @@ test("compact parsing accepts completed assistant tail but normal generation doe
 
 test("maps generation controls and tool_choice none", () => {
   const turn = parseResponses(response({ reasoning: { effort: "high" }, max_output_tokens: 42, tool_choice: "none", tools: [{ type: "function", name: "f", parameters: {} }] }), defaults, new Map())
-  assert.deepEqual(turn.generation, { reasoningEffort: "high", maxOutputTokens: 42 })
+  assert.deepEqual(turn.generation, { parallelToolCalls: true, reasoningEffort: "high", maxOutputTokens: 42 })
   assert.deepEqual(turn.tools, [])
+  assert.equal(parseResponses(response({ parallel_tool_calls: false }), defaults, new Map()).generation.parallelToolCalls, false)
+  assert.equal(parseChat(chat(), defaults).generation.parallelToolCalls, true)
 })
 
 test("tool results must resolve every pending call before generation", () => {

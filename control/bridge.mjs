@@ -233,6 +233,12 @@ function translate(push, toClient) {
           return
         }
         if (info.error) return finish(errorEvent(info.error))
+        // The step that emitted tool calls is complete: every call of the step has
+        // been seen, and Kilo reports the step's usage here.
+        if (info.time?.completed && info.finish === "tool-calls") {
+          if (!calls.size) return finish({ type: "error", status: 502, code: "runtime_protocol_error", message: "tool step finished without tool calls" })
+          return finish({ type: "done", finish: "tool_calls", usage: info.tokens })
+        }
         if (info.time?.completed && info.finish && info.finish !== "tool-calls") {
           const mapped = { stop: "stop", "end-turn": "stop", length: "length", "content-filter": "content_filter" }[info.finish]
           if (!mapped) return finish({ type: "error", status: 502, code: "runtime_protocol_error", message: "unsupported runtime finish reason" })
@@ -257,9 +263,8 @@ function translate(push, toClient) {
         const name = toClient.get(part.tool)
         if (!name) return finish({ type: "error", status: 502, code: "runtime_protocol_error", message: "model called an unknown tool" })
         calls.add(part.callID)
-        push({ type: "tool_call", id: part.callID, name, arguments: JSON.stringify(part.state?.input ?? {}) })
-        // Parallel tool calls are disabled by the plugin, so the first call ends this turn.
-        return finish({ type: "done", finish: "tool_calls" })
+        // Several calls may follow in the same step; the turn ends on the step's finish.
+        return push({ type: "tool_call", id: part.callID, name, arguments: JSON.stringify(part.state?.input ?? {}) })
       }
       case "session.status": {
         if (p.status?.type !== "retry") return

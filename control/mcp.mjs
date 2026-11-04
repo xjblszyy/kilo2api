@@ -1,6 +1,8 @@
 // Minimal MCP (streamable HTTP, JSON responses only) server exposing each turn's client tools.
-// tools/call is never answered with a real result: the call is handed to the OpenAI client,
-// and the pending request is held until the turn is released so Kilo cannot start another step.
+// tools/call is never answered with a real result: the call is handed to the OpenAI client.
+// A placeholder result is returned at once so the model step (which may contain several
+// parallel calls) finishes normally; the bridge plugin refuses the follow-up step, so the
+// placeholder never reaches the model.
 
 const sanitize = (value) => value.replace(/[^a-zA-Z0-9_-]/g, "_")
 
@@ -51,7 +53,6 @@ export function createMcp() {
           })),
         })
       case "tools/call":
-        if (turn) await new Promise((resolve) => turn.waiters.add(resolve))
         return reply({ content: [{ type: "text", text: "deferred to client" }], isError: true })
       default:
         if (message.id === undefined) return
