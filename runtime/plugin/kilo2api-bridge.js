@@ -35,6 +35,12 @@ function build(history, template) {
         parts: [
           part(0, { type: "text", text: item.text || (item.images?.length ? "(image)" : " ") }),
           ...(item.images ?? []).map((image, k) => file(`i${k}`, image, k)),
+          // Kilo appends an <environment_details> block (container cwd /workspace,
+          // timestamp) to user messages that lack one. It misleads clients' agents
+          // about their working directory and changes every request's prefix, which
+          // defeats prompt caching. This ignored placeholder suppresses it and is
+          // never sent to the model.
+          part("env", { type: "text", text: "<environment_details></environment_details>", synthetic: true, ignored: true }),
         ],
       }
     }

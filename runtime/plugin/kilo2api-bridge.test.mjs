@@ -40,12 +40,13 @@ test("bridge plugin turns images into user file parts and tool-result attachment
     const output = { messages: [template] }
     await hooks["experimental.chat.messages.transform"]({}, output)
     const [user, assistant] = output.messages
-    assert.deepEqual(user.parts.map((p) => p.type), ["text", "file"])
+    assert.deepEqual(user.parts.map((p) => p.type), ["text", "file", "text"])
+    assert.deepEqual({ synthetic: user.parts[2].synthetic, ignored: user.parts[2].ignored, starts: user.parts[2].text.startsWith("<environment_details>") }, { synthetic: true, ignored: true, starts: true })
     assert.equal(user.parts[0].text, "(image)")
     assert.deepEqual({ mime: user.parts[1].mime, url: user.parts[1].url }, { mime: "image/png", url: PNG })
     const attachment = assistant.parts[0].state.attachments[0]
     assert.deepEqual({ type: attachment.type, mime: attachment.mime, url: attachment.url }, { type: "file", mime: "image/png", url: PNG })
-    assert.equal(new Set([...user.parts, attachment].map((p) => p.id)).size, 3)
+    assert.equal(new Set([...user.parts, attachment].map((p) => p.id)).size, 4)
   } finally {
     globalThis.fetch = original
     delete process.env.KILO2API_CONTROL_URL
