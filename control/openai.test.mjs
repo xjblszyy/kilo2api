@@ -10,7 +10,8 @@ const response = (extra = {}) => ({ input: "hello", ...extra })
 test("rejects unsupported content and tool semantics instead of silently losing input", () => {
   assert.throws(() => parseChat(chat({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "x" } }] }] }), defaults), /content/)
   assert.throws(() => parseChat(chat({ tools: [{ type: "web_search" }] }), defaults), /tool/)
-  assert.throws(() => parseResponses(response({ parallel_tool_calls: true }), defaults, new Map()), /parallel_tool_calls/)
+  assert.doesNotThrow(() => parseResponses(response({ parallel_tool_calls: true }), defaults, new Map()))
+  assert.throws(() => parseResponses(response({ parallel_tool_calls: "yes" }), defaults, new Map()), /parallel_tool_calls/)
   assert.throws(() => parseResponses(response({ tool_choice: "required" }), defaults, new Map()), /tool_choice/)
 })
 

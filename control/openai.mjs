@@ -65,8 +65,10 @@ function validateBody(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)) throw new RequestError("request must be an object")
   if (body.stream !== undefined && typeof body.stream !== "boolean") throw new RequestError("stream must be a boolean")
   if (body.store !== undefined && typeof body.store !== "boolean") throw new RequestError("store must be a boolean")
-  if (body.parallel_tool_calls !== undefined && body.parallel_tool_calls !== false)
-    throw new RequestError("parallel_tool_calls=true is not supported by this runtime bridge; use false")
+  // true only *permits* several calls per turn; the bridge always runs tool calls
+  // serially (one per turn), which every client that allows parallel calls accepts.
+  if (body.parallel_tool_calls !== undefined && typeof body.parallel_tool_calls !== "boolean")
+    throw new RequestError("parallel_tool_calls must be a boolean")
   if (body.tool_choice !== undefined && !["auto", "none"].includes(body.tool_choice))
     throw new RequestError("unsupported tool_choice; use auto or none")
   if (body.n !== undefined && body.n !== 1) throw new RequestError("only n=1 is supported")

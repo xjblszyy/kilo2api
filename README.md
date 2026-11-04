@@ -83,9 +83,9 @@ print(result.output_text)
 
 ### 当前兼容边界
 
-- `parallel_tool_calls:true` 明确返回 `400`，目前仅串行工具；工具参数在完整调用出现后发送，不是上游参数逐 token 透传。
+- `parallel_tool_calls:true` 会被接受（Codex 等客户端默认发送），但实际按串行执行：每轮最多一个工具调用；工具参数在完整调用出现后发送，不是上游参数逐 token 透传。
 - `tool_choice` 支持 `auto` / `none`；强制工具选择、strict schema、非 function 工具暂不支持。
-- 仅支持文本内容；图片、音频、官方加密 reasoning、结构化输出和部分采样参数会明确拒绝。
+- 仅支持文本内容；图片、音频、官方加密 reasoning、部分采样参数会明确拒绝。结构化输出（Responses `text.format` / Chat `response_format` 的 `json_schema`、`json_object`）以系统指令模拟：要求模型只输出符合 schema 的原始 JSON，尽力而为，不提供 OpenAI 原生的严格保证。
 - 不支持 Responses background、WebSocket、远端 response 检索/删除，也未证明与官方 Codex 客户端完全等价。
 - 工具轮次在 Kilo step 完成前中止，usage 仍可能缺失/为 0；断开的 MCP 配置仍可能在 runtime 内残留为 disabled。
 - 流式支持背压和客户端断连取消；事件订阅丢失时当前请求失败，不静默重连后伪造完整输出。
