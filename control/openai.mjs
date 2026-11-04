@@ -234,7 +234,7 @@ function responsesToolsOf(body, items) {
     const name = internalToolName(namespace, item.name)
     // Codex re-declares its tools (additional_tools items accumulate in the
     // history); the latest declaration of a name wins.
-    registry.set(name, { kind: item.type, name: item.name, ...(inNamespace ? { namespace } : {}) })
+    registry.set(name, { kind: item.type, name: item.name, ...(inNamespace ? { namespace } : {}), ...(item.type === "function" && Array.isArray(item.parameters?.required) ? { required: item.parameters.required } : {}) })
     if (item.type === "function") {
       if (item.parameters != null && (typeof item.parameters !== "object" || Array.isArray(item.parameters))) throw new RequestError("invalid tool parameters")
       tools.set(name, { name, description: item.description, parameters: withoutEncryptedMarkers(item.parameters) })
@@ -269,6 +269,17 @@ function agentMessageText(item) {
   }).join("")
   const from = typeof item.author === "string" ? item.author : "agent", to = typeof item.recipient === "string" ? item.recipient : "agent"
   return `[Agent message from ${from} to ${to}]\n${text}`
+}
+
+// Models sometimes fill optional parameters with "" where the client expects
+// them omitted (Codex rejects spawn_agent reasoning_effort ""); drop those.
+function dropEmptyOptional(args, required) {
+  try {
+    const value = JSON.parse(args)
+    if (!value || typeof value !== "object" || Array.isArray(value)) return args
+    const kept = Object.fromEntries(Object.entries(value).filter(([key, v]) => v !== "" || required.includes(key)))
+    return Object.keys(kept).length === Object.keys(value).length ? args : JSON.stringify(kept)
+  } catch { return args }
 }
 
 function callOf(id, name, args) {
@@ -548,6 +559,7 @@ export async function writeResponses(events, res, { model, stream, turn, store }
       const custom = entry?.kind === "custom"
       let payload = event.arguments
       if (custom) { try { payload = String(JSON.parse(event.arguments).input ?? "") } catch { payload = "" } }
+      else if (entry) payload = dropEmptyOptional(payload, entry.required ?? [])
       const field = custom ? "input" : "arguments", events = custom ? "response.custom_tool_call_input" : "response.function_call_arguments"
       const item = { id: id(custom ? "ctc_" : "fc_"), type: custom ? "custom_tool_call" : "function_call", status: "completed", call_id: event.id, name: entry?.name ?? event.name, ...namespace, [field]: payload }
       const index = response.output.length

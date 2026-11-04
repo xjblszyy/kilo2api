@@ -245,3 +245,10 @@ test("Codex multi-agent: agent_message becomes readable input; encrypted markers
   const sealed = parseResponses({ input: [{ type: "agent_message", author: "/root", recipient: "/root/a", content: [{ type: "encrypted_content", encrypted_content: "gAAAAA" + "x".repeat(60) }] }] }, defaults, new Map())
   assert.match(sealed.history[0].text, /not readable/)
 })
+
+test("empty optional tool arguments are dropped; required ones are kept", async () => {
+  const turn = parseResponses({ input: [{ type: "additional_tools", tools: [{ type: "namespace", name: "functions", tools: [{ type: "function", name: "spawn_agent", parameters: { type: "object", properties: { message: { type: "string" }, reasoning_effort: { type: "string" }, task_name: { type: "string" } }, required: ["message", "task_name"] } }] }] }, { role: "user", content: "go" }] }, defaults, new Map())
+  const res = sink()
+  await writeResponses(events([{ type: "tool_call", id: "c", name: "spawn_agent", arguments: JSON.stringify({ message: "count", reasoning_effort: "", task_name: "" }) }, { type: "done", finish: "tool_calls" }]), res, { model: "test", turn, stream: false, store: new Map() })
+  assert.deepEqual(JSON.parse(JSON.parse(res.body).output[0].arguments), { message: "count", task_name: "" })
+})
