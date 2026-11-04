@@ -211,3 +211,20 @@ test("images in user messages and tool outputs are carried, not rejected", () =>
   assert.deepEqual(c.history[0].images, [{ url: PNG, mime: "image/png" }])
   assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_image", file_id: "file_1" }] }] }, defaults, new Map()), /file_id/)
 })
+
+test("files, refusals and unknown parts: inline text, attach PDFs, name what is unsupported", () => {
+  const b64 = (t) => Buffer.from(t).toString("base64")
+  const r = parseResponses({ input: [
+    { role: "user", content: [{ type: "input_text", text: "read these" }, { type: "input_file", filename: "notes.md", file_data: `data:text/markdown;base64,${b64("# hi")}` }, { type: "input_file", filename: "spec.pdf", file_data: b64("%PDF-1.4") }] },
+    { role: "assistant", content: [{ type: "refusal", refusal: "I can't help with that." }] },
+    { role: "user", content: "ok" },
+  ] }, defaults, new Map())
+  assert.equal(r.history[0].text, "read these\n--- notes.md ---\n# hi")
+  assert.deepEqual(r.history[0].images, [{ url: `data:application/pdf;base64,${b64("%PDF-1.4")}`, mime: "application/pdf", filename: "spec.pdf" }])
+  assert.equal(r.history[1].text, "I can't help with that.")
+  const c = parseChat(chat({ messages: [{ role: "user", content: [{ type: "file", file: { filename: "a.txt", file_data: b64("plain") } }] }] }), defaults)
+  assert.equal(c.history[0].text, "--- a.txt ---\nplain")
+  assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_file", file_id: "file_1", filename: "x.pdf" }] }] }, defaults, new Map()), /inline as file_data/)
+  assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_audio" }] }] }, defaults, new Map()), /unsupported content part type: input_audio/)
+  assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_file", filename: "a.zip", file_data: "data:application/zip;base64,UEs=" }] }] }, defaults, new Map()), /unsupported file type/)
+})

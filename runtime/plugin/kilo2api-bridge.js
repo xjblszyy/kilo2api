@@ -28,7 +28,7 @@ function build(history, template) {
     const part = (n, extra) => ({ id: `${messageID}_p${n}`, sessionID, messageID, ...extra })
     // Images become Kilo file parts (user) or tool-result attachments; Kilo
     // forwards both to OpenAI models as image input.
-    const file = (n, image, k) => part(n, { type: "file", mime: image.mime, url: image.url, filename: `image-${k + 1}` })
+    const file = (n, image, k) => part(n, { type: "file", mime: image.mime, url: image.url, filename: image.filename ?? `image-${k + 1}` })
     if (item.role === "user") {
       return {
         info: { ...template.info, id: messageID },

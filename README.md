@@ -85,7 +85,7 @@ print(result.output_text)
 
 - `parallel_tool_calls:true` 会被接受（Codex 等客户端默认发送），但实际按串行执行：每轮最多一个工具调用；工具参数在完整调用出现后发送，不是上游参数逐 token 透传。
 - 工具：支持 function 工具，以及 Codex 风格的 `additional_tools` 输入项、`namespace` 分组和 freeform `custom` 工具（如 `exec`、`apply_patch`）。custom 工具对模型表现为带单个字符串参数 `input` 的函数，返回时还原为 `custom_tool_call`；命名空间工具返回时带回 `namespace`。`tool_choice` 的 `required` 或指定函数按 `auto` 处理；`strict` 被忽略（schema 仍下发）。web_search 等托管工具无法在 runtime 执行，会被跳过；输入中的加密 `reasoning` 和托管工具记录也会被忽略。
-- 支持文本和图片内容：用户消息与工具结果中的图片（Responses `input_image`、Chat `image_url`，base64 data URL 或 http(s) 链接）以 Kilo 文件附件传给模型；不支持 `file_id` 引用。请求体上限默认 32MB（`KILO2API_MAX_BODY_BYTES`）。音频、官方加密 reasoning、部分采样参数会明确拒绝。结构化输出（Responses `text.format` / Chat `response_format` 的 `json_schema`、`json_object`）以系统指令模拟：要求模型只输出符合 schema 的原始 JSON，尽力而为，不提供 OpenAI 原生的严格保证。
+- 支持文本和图片内容：用户消息与工具结果中的图片（Responses `input_image`、Chat `image_url`，base64 data URL 或 http(s) 链接）以 Kilo 文件附件传给模型；文件附件（Responses `input_file`、Chat `file`，需内联 base64 `file_data`）：文本类文件直接展开为文本，PDF 和图片作为附件传给模型；不支持 `file_id` / `file_url` 引用和音频。请求体上限默认 32MB（`KILO2API_MAX_BODY_BYTES`）。音频、官方加密 reasoning、部分采样参数会明确拒绝。结构化输出（Responses `text.format` / Chat `response_format` 的 `json_schema`、`json_object`）以系统指令模拟：要求模型只输出符合 schema 的原始 JSON，尽力而为，不提供 OpenAI 原生的严格保证。
 - 不支持 Responses background、WebSocket、远端 response 检索/删除，也未证明与官方 Codex 客户端完全等价。
 - 工具轮次在 Kilo step 完成前中止，usage 仍可能缺失/为 0；断开的 MCP 配置仍可能在 runtime 内残留为 disabled。
 - 流式支持背压和客户端断连取消；事件订阅丢失时当前请求失败，不静默重连后伪造完整输出。

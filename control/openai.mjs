@@ -20,8 +20,10 @@ function textOf(content) {
     return content
       .map((part) => {
         if (typeof part === "string") return part
+        // A refusal replayed from an earlier assistant turn is still visible text.
+        if (part?.type === "refusal" && typeof part.refusal === "string") return part.refusal
         if (!part || !["text", "input_text", "output_text"].includes(part.type) || typeof part.text !== "string")
-          throw new RequestError("unsupported content part; only text content is supported")
+          throw new RequestError(`unsupported content part type: ${String(part?.type ?? typeof part).slice(0, 40)} (text, images and files are supported)`)
         return part.text
       })
       .filter(Boolean)
@@ -51,13 +53,34 @@ function imageOf(part) {
 }
 
 // Text plus images of a user message or tool output.
+// Files: Responses `input_file` / Chat `file` with inline base64 `file_data`.
+// Text files are inlined as text; PDFs and images go to the model as attachments.
+function fileOf(part) {
+  const file = part.type === "file" ? part.file ?? {} : part
+  const filename = typeof file.filename === "string" ? file.filename.slice(0, 200) : "file"
+  if (typeof file.file_data !== "string") throw new RequestError(`file "${filename}" must be sent inline as file_data (file_id and file_url are not supported)`)
+  const match = /^data:([\w.+-]+\/[\w.+-]+);base64,([A-Za-z0-9+/=\s]+)$/.exec(file.file_data)
+  const base64 = (match ? match[2] : file.file_data).replace(/\s/g, "")
+  if (!/^[A-Za-z0-9+/=]+$/.test(base64)) throw new RequestError(`file "${filename}" file_data must be base64`)
+  const ext = filename.split(".").pop()?.toLowerCase()
+  const mime = match?.[1] ?? (ext === "pdf" ? "application/pdf" : IMAGE_MIME[ext] ?? "text/plain")
+  if (mime.startsWith("text/") || ["application/json", "application/xml", "application/x-yaml"].includes(mime))
+    return { text: `--- ${filename} ---\n${Buffer.from(base64, "base64").toString("utf8")}` }
+  if (mime !== "application/pdf" && !mime.startsWith("image/")) throw new RequestError(`unsupported file type for "${filename}": ${mime}`)
+  return { attachment: { url: `data:${mime};base64,${base64}`, mime, filename } }
+}
+
 function contentOf(content) {
   if (content == null || typeof content === "string") return { text: content ?? "", images: [] }
   if (!Array.isArray(content)) throw new RequestError("content must be text or content parts")
   const texts = [], images = []
   for (const part of content) {
     if (part && (part.type === "input_image" || part.type === "image_url")) images.push(imageOf(part))
-    else texts.push(textOf([part]))
+    else if (part && (part.type === "input_file" || part.type === "file")) {
+      const { text, attachment } = fileOf(part)
+      if (text) texts.push(text)
+      if (attachment) images.push(attachment)
+    } else texts.push(textOf([part]))
   }
   if (images.length > 32) throw new RequestError("too many images in one message")
   return { text: texts.filter(Boolean).join("\n"), images }
