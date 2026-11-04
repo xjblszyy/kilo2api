@@ -397,7 +397,7 @@ function usageSection(list, compact = false, data = {}) {
   const rows = (compact ? list.slice(0, 5) : list)
     .map(
       (u) =>
-        `<tr><td class="mono">${esc(u.model || "未知")}</td><td>${esc(u.accountName || "未知账号")}${u.accountDeleted ? '<div class="quota-meta">已删除</div>' : ""}</td><td>${badge(u.protocol)}</td><td>${badge(u.status, ["success", "completed", 200, "200"].includes(u.status) ? "good" : u.errorCode ? "bad" : "")}${u.errorCode ? `<div class="quota-meta">${esc(u.errorCode)}</div>` : ""}</td><td class="numeric">${num(u.inputTokens)} / ${num(u.outputTokens)}</td><td class="numeric">${num(u.durationMs)} ms</td><td>${esc(date(u.createdAt))}</td></tr>`,
+        `<tr><td class="mono">${esc(u.model || "未知")}</td><td>${esc(u.accountName || "未知账号")}${u.accountDeleted ? '<div class="quota-meta">已删除</div>' : ""}</td><td>${badge(u.protocol)}</td><td>${badge(u.status, ["success", "completed", 200, "200"].includes(u.status) ? "good" : u.errorCode ? "bad" : "")}${u.errorCode ? `<div class="quota-meta">${esc(u.errorCode)}</div>` : ""}</td><td class="numeric">${num(u.inputTokens)} / ${num(u.outputTokens)}${u.cachedTokens ? `<div class="quota-meta">缓存命中 ${num(u.cachedTokens)}</div>` : ""}</td><td class="numeric">${num(u.durationMs)} ms</td><td>${esc(date(u.createdAt))}</td></tr>`,
     )
     .join("");
   return section(

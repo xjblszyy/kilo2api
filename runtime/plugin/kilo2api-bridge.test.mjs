@@ -11,7 +11,7 @@ test("bridge plugin forwards supported generation controls and fails closed on l
     const hooks = await Kilo2ApiBridge()
     const output = { options: {} }
     await hooks["chat.params"]({ sessionID: "session" }, output)
-    assert.equal(output.options.reasoningEffort, "high")
+    assert.deepEqual(output.options.reasoning, { effort: "high", enabled: true })
     assert.equal(output.maxOutputTokens, 42)
     globalThis.fetch = async () => new Response("unavailable", { status: 503 })
     await assert.rejects(hooks["experimental.chat.system.transform"]({ sessionID: "session" }, { system: ["default"] }), /context/)
@@ -67,6 +67,24 @@ test("bridge plugin allows parallel calls on request and refuses any follow-up s
     const user = { info: { id: "m", sessionID: "s", role: "user" }, parts: [] }
     await hooks["experimental.chat.messages.transform"]({}, { messages: [user] })
     await assert.rejects(hooks["experimental.chat.messages.transform"]({}, { messages: [user, { info: { id: "a", sessionID: "s", role: "assistant" }, parts: [] }] }), /turn complete/)
+  } finally {
+    globalThis.fetch = original
+    delete process.env.KILO2API_CONTROL_URL
+    delete process.env.KILO2API_INTERNAL_TOKEN
+  }
+})
+
+test("bridge plugin pins the gateway task id to the conversation cache key", async () => {
+  const original = globalThis.fetch
+  process.env.KILO2API_CONTROL_URL = "http://control.test"
+  process.env.KILO2API_INTERNAL_TOKEN = "test"
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ cacheKey: "conv-123" }))
+    const { Kilo2ApiBridge } = await import("./kilo2api-bridge.js")
+    const hooks = await Kilo2ApiBridge()
+    const output = { headers: {} }
+    await hooks["chat.headers"]({ sessionID: "s" }, output)
+    assert.deepEqual(output.headers, { "X-KILOCODE-TASKID": "conv-123" })
   } finally {
     globalThis.fetch = original
     delete process.env.KILO2API_CONTROL_URL

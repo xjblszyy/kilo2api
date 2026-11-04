@@ -20,15 +20,19 @@ export function validateTools(rid, tools) {
 export function createMcp() {
   const turns = new Map()
 
+  // rid is derived from the tool set, so identical tool sets (even from
+  // different runtimes) share one registration, reference counted.
   function register(rid, tools) {
     validateTools(rid, tools)
-    if (turns.has(rid)) throw new Error("duplicate MCP turn")
-    const turn = { tools, waiters: new Set() }
-    turns.set(rid, turn)
+    let turn = turns.get(rid)
+    if (turn && JSON.stringify(turn.tools) !== JSON.stringify(tools)) throw new Error("MCP tool set id collision")
+    if (!turn) { turn = { tools, refs: 0 }; turns.set(rid, turn) }
+    turn.refs++
+    let released = false
     return () => {
-      if (turns.get(rid) === turn) turns.delete(rid)
-      for (const resolve of turn.waiters) resolve()
-      turn.waiters.clear()
+      if (released) return
+      released = true
+      if (--turn.refs === 0 && turns.get(rid) === turn) turns.delete(rid)
     }
   }
 

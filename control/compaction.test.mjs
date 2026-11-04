@@ -102,8 +102,8 @@ test("compact uses an isolated tools-free summary turn, forwards signal and retu
   assert.equal(result.output[0].type, "compaction")
   assert.deepEqual(service.open(result.output[0].encrypted_content), { summary: "Useful summary" })
   assert.deepEqual(result.usage, {
-    input_tokens: 12, input_tokens_details: { cached_tokens: 2 },
-    output_tokens: 3, output_tokens_details: { reasoning_tokens: 1 }, total_tokens: 15,
+    input_tokens: 14, input_tokens_details: { cached_tokens: 2 },
+    output_tokens: 3, output_tokens_details: { reasoning_tokens: 1 }, total_tokens: 17,
   })
   assert.deepEqual(original, snapshot)
 })

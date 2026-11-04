@@ -105,8 +105,16 @@ export const Kilo2ApiBridge = async () => ({
     const ctx = await lookup(input.sessionID)
     if (!ctx) return
     output.options.parallelToolCalls = ctx.generation?.parallelToolCalls === true
-    if (ctx.generation?.reasoningEffort !== undefined) output.options.reasoningEffort = ctx.generation.reasoningEffort
+    // Kilo's gateway provider reads OpenRouter-shaped options and maps
+    // reasoning.effort to OpenAI's reasoning effort; reasoningEffort is ignored.
+    if (ctx.generation?.reasoningEffort !== undefined)
+      output.options.reasoning = { ...output.options.reasoning, effort: ctx.generation.reasoningEffort, ...(ctx.generation.reasoningEffort === "none" ? {} : { enabled: true }) }
     if (ctx.generation?.maxOutputTokens !== undefined) output.maxOutputTokens = ctx.generation.maxOutputTokens
-    if (ctx.conversationID) output.options.promptCacheKey = ctx.conversationID
+  },
+  // The gateway sets prompt_cache_key from the task id header (Kilo sends the
+  // per-request session id); a stable per-conversation id lets caching hit.
+  "chat.headers": async (input, output) => {
+    const ctx = await lookup(input.sessionID)
+    if (ctx?.cacheKey) output.headers["X-KILOCODE-TASKID"] = ctx.cacheKey
   },
 })

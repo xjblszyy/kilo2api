@@ -209,14 +209,14 @@ export function createControlStore(options = {}) {
     },
     recordUsage(input) {
       if (!object(input)) invalid()
-      const { accountId = null, protocol, model, status, inputTokens = 0, outputTokens = 0, durationMs = 0, errorCode = null } = input
+      const { accountId = null, protocol, model, status, inputTokens = 0, outputTokens = 0, cachedTokens = 0, durationMs = 0, errorCode = null } = input
       text(accountId, 256, true); text(protocol, 64); text(model, 256)
       if (!(typeof status === "string" || Number.isSafeInteger(status))) invalid()
       if (typeof status === "string") text(status, 64)
       if (errorCode !== null && (typeof errorCode !== "string" || !/^[a-zA-Z0-9_.-]{1,128}$/.test(errorCode))) invalid()
       const account = accountId ? db.prepare("SELECT data FROM accounts WHERE id=?").get(accountId) : null
       const accountName = account ? JSON.parse(account.data).name : null
-      return append("usage", { accountId, accountName, protocol, model, status, inputTokens: count(inputTokens), outputTokens: count(outputTokens), durationMs: count(durationMs), errorCode })
+      return append("usage", { accountId, accountName, protocol, model, status, inputTokens: count(inputTokens), outputTokens: count(outputTokens), cachedTokens: count(cachedTokens), durationMs: count(durationMs), errorCode })
     },
     countUsage() { return db.prepare("SELECT COUNT(*) AS count FROM usage").get().count },
     listUsage(options = {}) {

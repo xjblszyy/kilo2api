@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto"
 import { RequestError, sendJSON, sendError } from "./openai.mjs"
 import { normalizeAccountImport, parseProxyImport, kiloIdentity } from "./imports.mjs"
+import { totalInputTokens } from "./openai.mjs"
 
 const failure = (status, code, message) => Object.assign(new RequestError(message), { status, code })
 const identityHash = (id) => createHash("sha256").update(id).digest("hex")
@@ -108,7 +109,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       yield { type: "error", status: err.status >= 400 && err.status < 600 ? err.status : 502, code: errorCode, message: "account runtime request failed" }
     } finally {
       live.set(id, Math.max(0, (live.get(id) ?? 1) - 1))
-      store.recordUsage({ accountId: id, protocol: turn.protocol ?? "responses", model: turn.model, status, inputTokens: Math.max(0, Math.trunc(tokens?.input ?? 0)), outputTokens: Math.max(0, Math.trunc(tokens?.output ?? 0)), durationMs: Date.now() - started, errorCode })
+      store.recordUsage({ accountId: id, protocol: turn.protocol ?? "responses", model: turn.model, status, inputTokens: Math.max(0, Math.trunc(totalInputTokens(tokens))), cachedTokens: Math.max(0, Math.trunc(tokens?.cache?.read ?? 0)), outputTokens: Math.max(0, Math.trunc(tokens?.output ?? 0)), durationMs: Date.now() - started, errorCode })
     }
   }
 

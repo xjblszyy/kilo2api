@@ -19,7 +19,7 @@ function fixture(options = {}) {
     ...options.kilo,
   }
   const contexts = new Map()
-  const bridge = createBridge({ kilo, contexts, mcp: { register: (id) => { rid = id; return () => order.push("release") } }, controlURL: "http://local", timeoutMs: 60, cleanupTimeoutMs: 40, ...options.bridge })
+  const bridge = createBridge({ kilo, contexts, mcp: { register: (id) => { rid = id; return () => order.push("release") } }, controlURL: "http://local", timeoutMs: 60, cleanupTimeoutMs: 40, mcpIdleMs: 0, ...options.bridge })
   return { ...bridge, order, contexts, emit: (event) => listener(event), toolName: () => `${rid}_lookup` }
 }
 
@@ -47,7 +47,7 @@ for (const blockedPath of ["/mcp", "/session", "/session/s/prompt_async"]) {
 test("cancellation wakes blocked iteration and abort precedes MCP release", { timeout: 1000 }, async () => {
   const bridge = fixture()
   const controller = new AbortController()
-  const pending = Array.fromAsync(bridge.runTurn(turn, { signal: controller.signal }))
+  const pending = Array.fromAsync(bridge.runTurn({ ...turn, tools: [{ name: "lookup" }] }, { signal: controller.signal }))
   await new Promise((resolve) => setTimeout(resolve, 15))
   controller.abort(new Error("private reason"))
   const events = await pending
@@ -74,7 +74,6 @@ test("cleanup is bounded when abort hangs", { timeout: 1000 }, async () => {
   const bridge = fixture({ kilo: { call: async (_method, path) => path === "/session" ? { id: "s" } : never() } })
   const events = await Array.fromAsync(bridge.runTurn(turn))
   assert.equal(events.at(-1).code, "upstream_timeout")
-  assert.ok(bridge.order.includes("release"))
   assert.equal(bridge.contexts.size, 0)
 })
 
@@ -191,4 +190,34 @@ test("slow consumers cannot accumulate an unbounded event queue", async () => {
   bridge.emit({ type: "message.part.updated", properties: { part: { id: "p", type: "text", text: "a".repeat(1000) } } })
   assert.equal((await iterator.next()).value.code, "upstream_buffer_overflow")
   await iterator.return()
+})
+
+test("tool names are stable per tool set and a shared MCP connection is reused, then closed when idle", { timeout: 2000 }, async () => {
+  const calls = []
+  const registered = []
+  let listener
+  const kilo = {
+    call: async (method, path, body) => { calls.push(path); if (path === "/session") return { id: `s${calls.length}` }; if (path === "/mcp") return { [body.name]: { status: "connected" } } },
+    start: async () => {},
+    listen: (_id, fn) => { listener = fn; return () => {} },
+  }
+  const contexts = new Map(), seen = []
+  const bridge = createBridge({ kilo, contexts, mcp: { register: (id) => { registered.push(id); return () => registered.push(`released:${id}`) } }, controlURL: "http://local", timeoutMs: 200, cleanupTimeoutMs: 40, mcpIdleMs: 30 })
+  const tools = [{ name: "lookup", parameters: { type: "object" } }]
+  for (let i = 0; i < 2; i++) {
+    const it = bridge.runTurn({ ...turn, tools, instructions: "same" })
+    const first = it.next()
+    await new Promise((r) => setTimeout(r, 5))
+    const [ctx] = [...contexts.values()]
+    seen.push(ctx.cacheKey)
+    listener({ type: "message.updated", properties: { info: { id: "a", role: "assistant", finish: "stop", time: { completed: 1 } } } })
+    await first; for (let n = await it.next(); !n.done; n = await it.next());
+  }
+  assert.equal(calls.filter((p) => p === "/mcp").length, 1, "second turn reuses the connection")
+  assert.equal(registered.length, 1)
+  assert.match(registered[0], /^t[0-9a-f]{6}$/)
+  assert.equal(seen[0], seen[1], "cache key is stable without a client key")
+  await new Promise((r) => setTimeout(r, 80))
+  assert.ok(calls.includes(`/mcp/${registered[0]}/disconnect`), "idle connection is closed")
+  assert.deepEqual(registered.slice(1), [`released:${registered[0]}`])
 })

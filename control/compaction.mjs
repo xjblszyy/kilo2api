@@ -1,5 +1,8 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto"
 
+// Kilo splits input into uncached, cache-read and cache-write parts.
+const totalInputTokens = (tokens) => (tokens?.input ?? 0) + (tokens?.cache?.read ?? 0) + (tokens?.cache?.write ?? 0)
+
 class RequestError extends Error {
   constructor(message, status = 400, code = "invalid_compaction") {
     super(message)
@@ -123,11 +126,11 @@ export function createCompaction({ key, runTurn, thresholdTokens = 0, retainMess
         { id: id(), type: "compaction", encrypted_content },
       ],
       usage: {
-        input_tokens: tokens?.input ?? 0,
+        input_tokens: totalInputTokens(tokens),
         input_tokens_details: { cached_tokens: tokens?.cache?.read ?? 0 },
         output_tokens: tokens?.output ?? 0,
         output_tokens_details: { reasoning_tokens: tokens?.reasoning ?? 0 },
-        total_tokens: (tokens?.input ?? 0) + (tokens?.output ?? 0),
+        total_tokens: totalInputTokens(tokens) + (tokens?.output ?? 0),
       },
     }
   }

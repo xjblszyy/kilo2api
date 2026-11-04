@@ -8,16 +8,58 @@ import { PROVIDER, toRuntimeModel } from "./provider.mjs"
 //   { type: "text", delta } | { type: "tool_call", id, name, arguments } |
 //   { type: "done", finish: "stop" | "tool_calls", usage } | { type: "error", status, code, message }
 
-import { randomBytes } from "node:crypto"
+import { createHash } from "node:crypto"
 import { validateTools } from "./mcp.mjs"
 
 const sanitize = (value) => value.replace(/[^a-zA-Z0-9_-]/g, "_")
 const MAX_TRANSIENT_RETRIES = 2
 
-export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, timeoutMs = 300_000, cleanupTimeoutMs = 1000, maxQueueBytes = 4 * 1024 * 1024 }) {
+export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, timeoutMs = 300_000, cleanupTimeoutMs = 1000, maxQueueBytes = 4 * 1024 * 1024, mcpIdleMs = 10 * 60_000 }) {
   if (![timeoutMs, cleanupTimeoutMs].every((value) => Number.isFinite(value) && value > 0))
     throw new RangeError("invalid bridge timeout")
   if (!Number.isSafeInteger(maxQueueBytes) || maxQueueBytes <= 0) throw new RangeError("invalid event queue limit")
+
+  // Prompt caching needs a byte-identical prefix, and tool definitions are part
+  // of it. Tool names carry the MCP server id, so that id is derived from the
+  // tool set: the same tools always get the same names. Turns with the same
+  // tool set share one Kilo MCP connection, kept for a while after the last use.
+  const servers = new Map()
+  const closing = new Map()
+  async function acquireServer(rid, tools, call) {
+    let entry = servers.get(rid)
+    if (!entry) {
+      entry = { refs: 0, release: mcp.register(rid, tools) }
+      servers.set(rid, entry)
+    }
+    entry.refs++
+    clearTimeout(entry.idle)
+    entry.connected ??= (async () => {
+      await closing.get(rid) // a previous disconnect of this id must finish first
+      const status = await call("POST", "/mcp", {
+        name: rid,
+        config: { type: "remote", url: `${controlURL}/mcp/${rid}`, headers: { authorization: `Bearer ${internalToken}` }, oauth: false, timeout: timeoutMs },
+      })
+      if (status?.[rid]?.status !== "connected") throw new Error("bridge MCP not connected")
+    })()
+    try { await entry.connected }
+    catch (err) { entry.connected = undefined; releaseServer(rid); throw err }
+  }
+  function releaseServer(rid) {
+    const entry = servers.get(rid)
+    if (!entry || --entry.refs > 0) return
+    const close = () => {
+      if (entry.refs > 0 || servers.get(rid) !== entry) return
+      servers.delete(rid)
+      entry.release()
+      if (!entry.connected) return
+      const pending = kilo.call("POST", `/mcp/${rid}/disconnect`, undefined, { timeoutMs: cleanupTimeoutMs }).catch(() => {})
+        .finally(() => { if (closing.get(rid) === pending) closing.delete(rid) })
+      closing.set(rid, pending)
+    }
+    if (mcpIdleMs === 0) return close()
+    entry.idle = setTimeout(close, mcpIdleMs)
+    entry.idle.unref?.()
+  }
 
   async function* runTurn(turn, { signal } = {}) {
     const controller = new AbortController()
@@ -27,7 +69,7 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
     const timer = setTimeout(() => controller.abort(new DOMException("turn timed out", "TimeoutError")), timeoutMs)
     const options = { signal: controller.signal, timeoutMs }
     const call = (method, path, body) => bounded(() => kilo.call(method, path, body, options), controller.signal)
-    const rid = "c" + randomBytes(3).toString("hex")
+    const rid = "t" + createHash("sha256").update(JSON.stringify(turn.tools)).digest("hex").slice(0, 6)
     const toKilo = new Map()
     const toClient = new Map()
     const queue = []
@@ -47,7 +89,6 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
     }
 
     let sessionID
-    let mcpAttempted = false
     let stop = () => {}
     let release = () => {}
     try {
@@ -58,23 +99,14 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
         toKilo.set(tool.name, kiloName)
         toClient.set(kiloName, tool.name)
       }
-      release = mcp.register(rid, turn.tools)
       if (turn.tools.length) {
-        mcpAttempted = true
-        const status = await call("POST", "/mcp", {
-          name: rid,
-          config: {
-            type: "remote",
-            url: `${controlURL}/mcp/${rid}`,
-            headers: { authorization: `Bearer ${internalToken}` },
-            oauth: false,
-            timeout: timeoutMs,
-          },
-        })
-        if (status?.[rid]?.status !== "connected") {
+        try { await acquireServer(rid, turn.tools, call) }
+        catch (err) {
+          if (controller.signal.aborted) throw controller.signal.reason
           yield { type: "error", status: 502, code: "runtime_protocol_error", message: "bridge MCP not connected" }
           return
         }
+        release = () => releaseServer(rid)
       }
 
       const session = await call("POST", "/session", {
@@ -87,6 +119,9 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
       sessionID = session.id
 
       contexts.set(sessionID, {
+        // Kilo's gateway derives prompt_cache_key from the task id header, so a
+        // stable per-conversation value is what lets upstream prompt caching hit.
+        cacheKey: turn.conversationID ?? "k2a-" + createHash("sha256").update(JSON.stringify([turn.model, turn.instructions, turn.tools])).digest("hex").slice(0, 32),
         instructions: turn.instructions,
         generation: turn.generation,
         conversationID: turn.conversationID,
@@ -148,7 +183,7 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
       controller.abort()
       stop()
       // Never unblock deferred MCP calls while the runtime can still advance the turn.
-      const stepTimeoutMs = cleanupTimeoutMs / Math.max(1, (sessionID ? 2 : 0) + (mcpAttempted ? 1 : 0))
+      const stepTimeoutMs = cleanupTimeoutMs / Math.max(1, sessionID ? 2 : 0)
       const clean = async (method, path) => {
         const cleanup = new AbortController()
         const cleanupTimer = setTimeout(() => cleanup.abort(), stepTimeoutMs)
@@ -170,7 +205,6 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
         contexts.delete(sessionID)
         await clean("DELETE", `/session/${sessionID}`)
       }
-      if (mcpAttempted) await clean("POST", `/mcp/${rid}/disconnect`)
     }
   }
 
@@ -289,7 +323,10 @@ function translate(push, toClient) {
 
 function errorEvent(error) {
   const status = error?.data?.statusCode
-  const message = "upstream request failed"
+  // Pass the upstream reason through (bounded, single line) so client errors
+  // such as an unsupported parameter are diagnosable; it carries no credentials.
+  const detail = typeof error?.data?.message === "string" ? error.data.message.replace(/\s+/g, " ").slice(0, 300) : ""
+  const message = detail ? `upstream request failed: ${detail}` : "upstream request failed"
   if (error?.name === "ProviderAuthError" || status === 401 || status === 403)
     return { type: "error", status: 401, code: "upstream_auth_failed", message }
   if (status === 429) return { type: "error", status: 429, code: "upstream_rate_limited", message }

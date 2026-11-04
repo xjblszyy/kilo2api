@@ -374,12 +374,21 @@ export async function writeChat(events, res, { model, stream, includeUsage = fal
   })
 }
 
+// Kilo reports input split into uncached, cache-read and cache-write parts;
+// OpenAI's input/prompt tokens are the sum, with cache reads as cached tokens.
+export function totalInputTokens(tokens) {
+  return (tokens?.input ?? 0) + (tokens?.cache?.read ?? 0) + (tokens?.cache?.write ?? 0)
+}
+
 function chatUsage(tokens) {
   if (!tokens) return
+  const input = totalInputTokens(tokens)
   return {
-    prompt_tokens: tokens.input ?? 0,
+    prompt_tokens: input,
+    prompt_tokens_details: { cached_tokens: tokens.cache?.read ?? 0 },
     completion_tokens: tokens.output ?? 0,
-    total_tokens: (tokens.input ?? 0) + (tokens.output ?? 0),
+    completion_tokens_details: { reasoning_tokens: tokens.reasoning ?? 0 },
+    total_tokens: input + (tokens.output ?? 0),
   }
 }
 
@@ -554,11 +563,11 @@ export async function writeResponses(events, res, { model, stream, turn, store }
 function responsesUsage(tokens) {
   if (!tokens) return null
   return {
-    input_tokens: tokens.input ?? 0,
+    input_tokens: totalInputTokens(tokens),
     input_tokens_details: { cached_tokens: tokens.cache?.read ?? 0 },
     output_tokens: tokens.output ?? 0,
     output_tokens_details: { reasoning_tokens: tokens.reasoning ?? 0 },
-    total_tokens: (tokens.input ?? 0) + (tokens.output ?? 0),
+    total_tokens: totalInputTokens(tokens) + (tokens.output ?? 0),
   }
 }
 
