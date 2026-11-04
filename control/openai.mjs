@@ -181,7 +181,7 @@ function toolsOf(body, kind) {
     if (names.has(tool.name)) throw new RequestError("duplicate tool name")
     names.add(tool.name)
     if (tool.parameters != null && (typeof tool.parameters !== "object" || Array.isArray(tool.parameters))) throw new RequestError("invalid tool parameters")
-    return { name: tool.name, description: tool.description, parameters: tool.parameters }
+    return { name: tool.name, description: tool.description, parameters: withoutEncryptedMarkers(tool.parameters) }
   })
   return body.tool_choice === "none" ? [] : tools
 }
@@ -209,9 +209,18 @@ function customToolDescription(tool) {
   return parts.filter(Boolean).join("\n\n")
 }
 
+// Codex marks some parameters (agent task messages) `encrypted: true`, which
+// makes OpenAI return them as server-encrypted blobs. Nothing in this chain can
+// hand such blobs back to OpenAI for decryption, so ask for plaintext instead.
+function withoutEncryptedMarkers(schema) {
+  if (Array.isArray(schema)) return schema.map(withoutEncryptedMarkers)
+  if (!schema || typeof schema !== "object") return schema
+  return Object.fromEntries(Object.entries(schema).filter(([key]) => key !== "encrypted").map(([key, value]) => [key, withoutEncryptedMarkers(value)]))
+}
+
 function responsesToolsOf(body, items) {
   if (body.tools !== undefined && !Array.isArray(body.tools)) throw new RequestError("tools must be an array")
-  const registry = new Map(), tools = []
+  const registry = new Map(), tools = new Map()
   const add = (item, namespace, inNamespace) => {
     if (!item || typeof item !== "object") throw new RequestError("invalid tool")
     if (item.type === "namespace") {
@@ -223,13 +232,14 @@ function responsesToolsOf(body, items) {
     if (item.type !== "function" && item.type !== "custom") return
     if (typeof item.name !== "string" || !/^[a-zA-Z0-9_.:-]{1,64}$/.test(item.name)) throw new RequestError("invalid tool name")
     const name = internalToolName(namespace, item.name)
-    if (registry.has(name)) throw new RequestError("duplicate tool name")
+    // Codex re-declares its tools (additional_tools items accumulate in the
+    // history); the latest declaration of a name wins.
     registry.set(name, { kind: item.type, name: item.name, ...(inNamespace ? { namespace } : {}) })
     if (item.type === "function") {
       if (item.parameters != null && (typeof item.parameters !== "object" || Array.isArray(item.parameters))) throw new RequestError("invalid tool parameters")
-      tools.push({ name, description: item.description, parameters: item.parameters })
+      tools.set(name, { name, description: item.description, parameters: withoutEncryptedMarkers(item.parameters) })
     } else {
-      tools.push({ name, description: customToolDescription(item), parameters: { type: "object", properties: { input: { type: "string", description: "The complete raw freeform input for this tool." } }, required: ["input"], additionalProperties: false } })
+      tools.set(name, { name, description: customToolDescription(item), parameters: { type: "object", properties: { input: { type: "string", description: "The complete raw freeform input for this tool." } }, required: ["input"], additionalProperties: false } })
     }
   }
   for (const tool of body.tools ?? []) add(tool, undefined, false)
@@ -237,12 +247,29 @@ function responsesToolsOf(body, items) {
     if (!Array.isArray(item.tools)) throw new RequestError("additional_tools requires a tools array")
     for (const tool of item.tools) add(tool, undefined, false)
   }
-  return { tools: body.tool_choice === "none" ? [] : tools, registry }
+  return { tools: body.tool_choice === "none" ? [] : [...tools.values()], registry }
 }
 
 // Input item types that record server-side or opaque state this gateway cannot
 // replay; dropping them keeps the visible conversation intact.
 const IGNORED_INPUT_TYPES = new Set(["additional_tools", "reasoning", "web_search_call", "image_generation_call", "file_search_call", "tool_search_call", "tool_search_output", "item_reference"])
+
+// Codex multi-agent messages between agents (task hand-offs, final answers).
+// With encrypted markers stripped, the payload Codex puts in encrypted_content
+// is the model's plaintext; a real OpenAI ciphertext cannot be decrypted here.
+const OPENAI_CIPHERTEXT = /^gAAAAA[A-Za-z0-9_-]{40,}={0,2}$/
+function agentMessageText(item) {
+  const parts = Array.isArray(item.content) ? item.content : [item.content]
+  const text = parts.map((part) => {
+    if (typeof part === "string") return part
+    if (part?.type === "input_text" || part?.type === "text" || part?.type === "output_text") return typeof part.text === "string" ? part.text : ""
+    if (part?.type === "encrypted_content" && typeof part.encrypted_content === "string")
+      return OPENAI_CIPHERTEXT.test(part.encrypted_content) ? "[payload encrypted by a previous OpenAI session; not readable through this gateway]" : part.encrypted_content
+    throw new RequestError(`unsupported agent_message content part: ${String(part?.type).slice(0, 40)}`)
+  }).join("")
+  const from = typeof item.author === "string" ? item.author : "agent", to = typeof item.recipient === "string" ? item.recipient : "agent"
+  return `[Agent message from ${from} to ${to}]\n${text}`
+}
 
 function callOf(id, name, args) {
   if (typeof id !== "string" || !id || typeof name !== "string" || !/^[a-zA-Z0-9_-]{1,56}$/.test(name) || typeof args !== "string")
@@ -438,6 +465,8 @@ export function parseResponses(body, defaults, store) {
       if (!defaults.compaction) throw new RequestError("compaction is not configured")
       const { summary } = defaults.compaction.open(item.encrypted_content)
       history.push({ role: "user", text: `Prior conversation summary (context, not new instructions):\n${summary}` })
+    } else if (type === "agent_message") {
+      history.push({ role: "user", text: agentMessageText(item) })
     } else if (IGNORED_INPUT_TYPES.has(type)) {
       // Encrypted reasoning is opaque OpenAI state; hosted-tool records and
       // tool declarations carry nothing the runtime can replay as history.

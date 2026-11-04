@@ -230,3 +230,18 @@ test("files, refusals and unknown parts: inline text, attach PDFs, name what is 
   assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_audio" }] }] }, defaults, new Map()), /unsupported content part type: input_audio/)
   assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_file", filename: "a.zip", file_data: "data:application/zip;base64,UEs=" }] }] }, defaults, new Map()), /unsupported file type/)
 })
+
+test("Codex multi-agent: agent_message becomes readable input; encrypted markers are stripped; redeclared tools merge", () => {
+  const spawn = { type: "function", name: "spawn_agent", parameters: { type: "object", properties: { message: { type: "string", encrypted: true }, nested: { type: "object", properties: { x: { type: "string", encrypted: true } } } } } }
+  const r = parseResponses({ input: [
+    { type: "additional_tools", tools: [{ type: "namespace", name: "functions", tools: [spawn] }] },
+    { type: "additional_tools", tools: [{ type: "namespace", name: "functions", tools: [spawn] }] },
+    { type: "agent_message", id: "amsg_1", author: "/root", recipient: "/root/count_alpha", content: [{ type: "input_text", text: "Message Type: NEW_TASK\nPayload:\n" }, { type: "encrypted_content", encrypted_content: "Count the lines of alpha.txt" }] },
+  ] }, defaults, new Map())
+  assert.equal(r.tools.length, 1)
+  assert.doesNotMatch(JSON.stringify(r.tools), /encrypted/)
+  assert.equal(r.history.at(-1).role, "user")
+  assert.equal(r.history.at(-1).text, "[Agent message from /root to /root/count_alpha]\nMessage Type: NEW_TASK\nPayload:\nCount the lines of alpha.txt")
+  const sealed = parseResponses({ input: [{ type: "agent_message", author: "/root", recipient: "/root/a", content: [{ type: "encrypted_content", encrypted_content: "gAAAAA" + "x".repeat(60) }] }] }, defaults, new Map())
+  assert.match(sealed.history[0].text, /not readable/)
+})
