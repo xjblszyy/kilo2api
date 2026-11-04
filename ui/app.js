@@ -318,9 +318,15 @@ function chatgptQuotaLine(q) {
     ? `${badge("额度已用尽", "bad")}<div class="quota-meta" title="${esc(date(limited.until))}">${limited.exact ? "预计" : "约"} ${esc(until(limited.until))} 后恢复 · 暂停调度</div><div class="quota-meta">${link}</div>`
     : `${badge("额度正常", "good")}<div class="quota-meta">未触发套餐上限 · ${link}</div>`;
 }
+function modelLimitLines(q) {
+  return Object.entries(q?.modelLimits ?? {})
+    .filter(([, limit]) => limit > Date.now())
+    .map(([model, limit]) => `<div class="quota-meta" title="${esc(date(limit))}">${badge("模型额度用尽", "bad")} ${esc(model)} · 约 ${esc(until(limit))} 后恢复</div>`)
+    .join("");
+}
 function quotaBalance(q) {
   const balance = typeof q?.balance === "number" ? `$${num(q.balance)}` : "未知";
-  return `${chatgptQuotaLine(q)}<div class="quota-meta">Kilo 余额 ${esc(balance)}（BYOK 不扣）</div>`;
+  return `${chatgptQuotaLine(q)}${modelLimitLines(q)}<div class="quota-meta">Kilo 余额 ${esc(balance)}（BYOK 不扣）</div>`;
 }
 function quotaBars(q) {
   const s = byokState(q);

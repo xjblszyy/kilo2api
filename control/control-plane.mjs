@@ -52,6 +52,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     const byokReady = (account) => account.quota?.provider !== "kilo" || !account.quota.byok || (account.quota.byok.connected && account.quota.byok.models.includes(model))
     // Kilo passes a ChatGPT plan-limit 429 through and records it; skip such
     // accounts until OpenAI's reset time (or Kilo's 5-hour notice window).
+    const modelLimited = (account) => (account.quota?.modelLimits?.[model] ?? 0) > Date.now()
     const chatgptLimited = (account) => {
       const limit = account.quota?.chatgpt?.usageLimit
       if (!limit) return false
@@ -65,10 +66,11 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       if (!available(account)) throw failure(409, "account_unavailable", "the pinned account is disabled, busy or not authorized")
       if (!turn.quotaProbe && (account.quota?.allowed === false || account.quota?.limitReached === true)) throw failure(429, "account_rate_limited", "the pinned account is quota limited; refresh its quota before retrying")
       if (!turn.quotaProbe && chatgptLimited(account)) throw failure(429, "chatgpt_usage_limit", "该账号绑定的 ChatGPT 套餐额度已用尽，请等待重置")
+      if (!turn.quotaProbe && modelLimited(account)) throw failure(429, "chatgpt_usage_limit", `该账号的 ChatGPT 套餐中 ${model} 的额度已用尽，请换用其他模型或等待重置`)
       if (!byokReady(account)) throw failure(409, "byok_unavailable", "该账号未绑定 ChatGPT BYOK，或该模型不能经 BYOK 提供；为避免消耗 Kilo 余额已拒绝")
       return { ...turn, accountId: account.id }
     }
-    const accounts = visible().filter((account) => available(account) && byokReady(account) && !chatgptLimited(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
+    const accounts = visible().filter((account) => available(account) && byokReady(account) && !chatgptLimited(account) && !modelLimited(account) && account.quota?.allowed !== false && account.quota?.limitReached !== true)
     accounts.sort((a, b) => (live.get(a.id) ?? 0) - (live.get(b.id) ?? 0) || (lastUsed.get(a.id) ?? 0) - (lastUsed.get(b.id) ?? 0))
     if (!accounts.length) throw failure(503, "no_available_account", "no enabled authorized account is available")
     return { ...turn, accountId: accounts[0].id }
@@ -97,8 +99,13 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
         if (event.type === "done") { status = event.finish === "length" ? "incomplete" : "completed"; tokens = event.usage }
         if (event.type === "error") {
           status = "failed"; errorCode = event.code
-          if (event.status === 429) {
-            const account = store.getAccount(id)
+          const account = store.getAccount(id)
+          if (event.code === "chatgpt_usage_limit") {
+            // ChatGPT subscription-sharing limits are per model: park only this
+            // model on this account (5h, Kilo's notice window), others keep working.
+            const modelLimits = { ...(account.quota?.modelLimits ?? {}), [turn.model]: Date.now() + 5 * 3600_000 }
+            store.updateAccount(id, { quota: { ...(account.quota ?? {}), modelLimits }, lastError: `chatgpt_usage_limit:${turn.model}` })
+          } else if (event.status === 429) {
             store.updateAccount(id, { quota: { ...(account.quota ?? {}), allowed: false, limitReached: true }, lastError: "upstream_rate_limited" })
           }
         }

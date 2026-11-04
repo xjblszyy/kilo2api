@@ -221,3 +221,14 @@ test("tool names are stable per tool set and a shared MCP connection is reused, 
   assert.ok(calls.includes(`/mcp/${registered[0]}/disconnect`), "idle connection is closed")
   assert.deepEqual(registered.slice(1), [`released:${registered[0]}`])
 })
+
+test("subscription sharing usage limit maps to 429 with the upstream reason", { timeout: 1000 }, async () => {
+  const bridge = fixture()
+  const it = bridge.runTurn(turn)
+  const first = it.next()
+  await new Promise((r) => setTimeout(r, 5))
+  bridge.emit({ type: "session.error", properties: { error: { name: "APIError", data: { statusCode: 400, message: "The ChatGPT user has reached their Subscription Sharing usage limit." } } } })
+  const event = (await first).value
+  assert.deepEqual([event.status, event.code], [429, "chatgpt_usage_limit"])
+  assert.match(event.message, /Subscription Sharing usage limit/)
+})

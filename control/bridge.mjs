@@ -327,6 +327,9 @@ function errorEvent(error) {
   // such as an unsupported parameter are diagnosable; it carries no credentials.
   const detail = typeof error?.data?.message === "string" ? error.data.message.replace(/\s+/g, " ").slice(0, 300) : ""
   const message = detail ? `upstream request failed: ${detail}` : "upstream request failed"
+  // OpenAI's subscription-sharing limit (per model) arrives with various status
+  // codes; it is a usage limit, not a malformed request.
+  if (/subscription sharing usage limit|usage limit/i.test(detail)) return { type: "error", status: 429, code: "chatgpt_usage_limit", message }
   if (error?.name === "ProviderAuthError" || status === 401 || status === 403)
     return { type: "error", status: 401, code: "upstream_auth_failed", message }
   if (status === 429) return { type: "error", status: 429, code: "upstream_rate_limited", message }

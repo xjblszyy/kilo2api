@@ -298,3 +298,19 @@ test("usage is paginated newest first with total and clamped page", async (t) =>
   assert.equal((await request("GET", "/admin/control/usage")).body.pageSize, 20)
   for (const bad of ["pageSize=0", "pageSize=201", "page=0", "page=x"]) await assert.rejects(request("GET", `/admin/control/usage?${bad}`), (err) => err.status === 400)
 })
+
+test("a ChatGPT per-model usage limit parks only that model on that account", async (t) => {
+  let fail = true
+  const { plane, store } = fixture(t, { runtimes: { async *runTurn() {
+    if (fail) { yield { type: "error", status: 429, code: "chatgpt_usage_limit", message: "limit" }; return }
+    yield { type: "text", delta: "ok" }; yield { type: "done", finish: "stop", usage: {} }
+  } } })
+  const a = store.createAccount({ name: "a", authState: "ready" })
+  for await (const _ of plane.runTurn({ model: "test" })) {}
+  fail = false
+  assert.ok(store.getAccount(a.id).quota.modelLimits.test > Date.now())
+  assert.notEqual(store.getAccount(a.id).quota.limitReached, true)
+  assert.throws(() => plane.selectAccount({ model: "test" }), (err) => err.status === 503)
+  assert.throws(() => plane.selectAccount({ model: "test" }, a.id), (err) => err.code === "chatgpt_usage_limit")
+  assert.equal(plane.selectAccount({ model: "other" }).accountId, a.id)
+})
