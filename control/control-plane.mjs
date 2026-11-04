@@ -101,9 +101,10 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
           status = "failed"; errorCode = event.code
           const account = store.getAccount(id)
           if (event.code === "chatgpt_usage_limit") {
-            // ChatGPT subscription-sharing limits are per model: park only this
-            // model on this account (5h, Kilo's notice window), others keep working.
-            const modelLimits = { ...(account.quota?.modelLimits ?? {}), [turn.model]: Date.now() + 5 * 3600_000 }
+            // ChatGPT subscription-sharing limits are per model and can reset within
+            // minutes (no reset time is reported): park only this model on this
+            // account for 15 minutes, then let traffic probe it again.
+            const modelLimits = { ...(account.quota?.modelLimits ?? {}), [turn.model]: Date.now() + 15 * 60_000 }
             store.updateAccount(id, { quota: { ...(account.quota ?? {}), modelLimits }, lastError: `chatgpt_usage_limit:${turn.model}` })
           } else if (event.status === 429) {
             store.updateAccount(id, { quota: { ...(account.quota ?? {}), allowed: false, limitReached: true }, lastError: "upstream_rate_limited" })
