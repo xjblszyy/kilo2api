@@ -55,7 +55,8 @@ export function readConfig(env = process.env) {
     controlURL: env.KILO2API_CONTROL_URL ?? "http://host.docker.internal:8790",
     model: (env.KILO2API_DEFAULT_MODEL ?? "gpt-6.1-terra").replace(/^openai\//, ""),
     allowedModels,
-    maxBody: integer("KILO2API_MAX_BODY_BYTES", 4 * 1024 * 1024),
+    // Base64 screenshots make agent requests large; 32 MiB leaves room for several.
+    maxBody: integer("KILO2API_MAX_BODY_BYTES", 32 * 1024 * 1024),
     maxConcurrent: integer("KILO2API_MAX_CONCURRENT", 4, 1, 256),
     timeoutMs: integer("KILO2API_TIMEOUT_MS", 300_000, 1000, 1_800_000),
     // Default 800000 (UTF-8 bytes, roughly 200k-400k real tokens): well before the

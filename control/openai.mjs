@@ -29,8 +29,44 @@ function textOf(content) {
   throw new RequestError("content must be text or text parts")
 }
 
+function userMessage(content) {
+  const { text, images } = contentOf(content)
+  return images.length ? { role: "user", text, images } : { role: "user", text }
+}
+
+// Images: Responses `input_image` (image_url string) and Chat `image_url`
+// ({ url }) as data URLs or http(s) links. They travel in the neutral history
+// next to text and reach Kilo as file parts / tool-result attachments.
+const IMAGE_MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp" }
+function imageOf(part) {
+  const url = part.type === "image_url" ? part.image_url?.url ?? part.image_url : part.image_url?.url ?? part.image_url
+  if (part.type === "input_image" && part.file_id && !url) throw new RequestError("image file_id references are not supported; send image data or a URL")
+  if (typeof url !== "string") throw new RequestError("image part requires an image URL")
+  const data = /^data:(image\/(?:png|jpeg|gif|webp));base64,[A-Za-z0-9+/=\s]+$/.exec(url)
+  if (data) return { url: url.replace(/\s/g, ""), mime: data[1] }
+  let parsed
+  try { parsed = new URL(url) } catch { throw new RequestError("invalid image URL") }
+  if (!["https:", "http:"].includes(parsed.protocol) || url.length > 8192) throw new RequestError("image must be a base64 data URL (png, jpeg, gif, webp) or an http(s) URL")
+  return { url, mime: IMAGE_MIME[parsed.pathname.split(".").pop()?.toLowerCase()] ?? "image/png" }
+}
+
+// Text plus images of a user message or tool output.
+function contentOf(content) {
+  if (content == null || typeof content === "string") return { text: content ?? "", images: [] }
+  if (!Array.isArray(content)) throw new RequestError("content must be text or content parts")
+  const texts = [], images = []
+  for (const part of content) {
+    if (part && (part.type === "input_image" || part.type === "image_url")) images.push(imageOf(part))
+    else texts.push(textOf([part]))
+  }
+  if (images.length > 32) throw new RequestError("too many images in one message")
+  return { text: texts.filter(Boolean).join("\n"), images }
+}
+
 function outputOf(value) {
-  return typeof value === "string" ? value : textOf(value) || JSON.stringify(value ?? "")
+  if (typeof value === "string") return { output: value, images: [] }
+  if (Array.isArray(value)) { const { text, images } = contentOf(value); return { output: text, images } }
+  return { output: JSON.stringify(value ?? ""), images: [] }
 }
 
 function normalizeModel(model, fallback) {
@@ -40,12 +76,13 @@ function normalizeModel(model, fallback) {
 }
 
 // Attach tool outputs to the assistant call that produced them.
-function attachOutput(history, callID, output) {
+function attachOutput(history, callID, { output, images }) {
   for (let i = history.length - 1; i >= 0; i--) {
     const call = history[i].calls?.find((c) => c.id === callID)
     if (call) {
       if (call.output !== undefined) throw new RequestError("duplicate tool output")
       call.output = output
+      if (images.length) call.images = images
       return
     }
   }
@@ -209,7 +246,7 @@ export function parseChat(body, defaults) {
         instructions.push(textOf(message.content))
         break
       case "user":
-        history.push({ role: "user", text: textOf(message.content) })
+        history.push(userMessage(message.content))
         break
       case "assistant":
         if (message.tool_calls != null && !Array.isArray(message.tool_calls)) throw new RequestError("tool_calls must be an array")
@@ -348,7 +385,7 @@ export function parseResponses(body, defaults, store) {
     const type = item.type ?? "message"
     if (type === "message") {
       if (item.role === "system" || item.role === "developer") inputInstructions.push({ role: item.role, text: textOf(item.content) })
-      else if (item.role === "user") history.push({ role: "user", text: textOf(item.content) })
+      else if (item.role === "user") history.push(userMessage(item.content))
       else if (item.role === "assistant") history.push({ role: "assistant", text: textOf(item.content), calls: [] })
       else throw new RequestError(`unsupported role: ${item.role}`)
     } else if (type === "function_call" || type === "custom_tool_call") {

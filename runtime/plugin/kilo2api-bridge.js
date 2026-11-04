@@ -26,10 +26,16 @@ function build(history, template) {
   return history.map((item, i) => {
     const messageID = `${template.info.id}_h${String(i).padStart(4, "0")}`
     const part = (n, extra) => ({ id: `${messageID}_p${n}`, sessionID, messageID, ...extra })
+    // Images become Kilo file parts (user) or tool-result attachments; Kilo
+    // forwards both to OpenAI models as image input.
+    const file = (n, image, k) => part(n, { type: "file", mime: image.mime, url: image.url, filename: `image-${k + 1}` })
     if (item.role === "user") {
       return {
         info: { ...template.info, id: messageID },
-        parts: [part(0, { type: "text", text: item.text || " " })],
+        parts: [
+          part(0, { type: "text", text: item.text || (item.images?.length ? "(image)" : " ") }),
+          ...(item.images ?? []).map((image, k) => file(`i${k}`, image, k)),
+        ],
       }
     }
     const parts = []
@@ -44,6 +50,7 @@ function build(history, template) {
             status: "completed",
             input: call.input ?? {},
             output: call.output ?? "",
+            ...(call.images?.length ? { attachments: call.images.map((image, k) => file(`${n + 1}a${k}`, image, k)) } : {}),
             title: call.name,
             metadata: {},
             time: { start: now, end: now },

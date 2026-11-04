@@ -272,3 +272,15 @@ test("invalid numeric configuration cannot disable bounds or silently drop messa
     { maxStateBytes: 0 }, { maxStateBytes: Infinity }, { maxStateBytes: NaN },
   ]) assert.throws(() => createCompaction({ key, ...options }), requestError)
 })
+
+test("images count as a fixed estimate and never reach the summarizer as base64", async () => {
+  const big = "data:image/png;base64," + "A".repeat(500000)
+  const turn = { model: "m", instructions: "", tools: [], history: [{ role: "user", text: "look", images: [{ url: big, mime: "image/png" }] }] }
+  const mustNotRun = async function* () { throw new Error("unexpected summarization") }
+  assert.equal(await createCompaction({ key, thresholdTokens: 10000, runTurn: mustNotRun }).prepare(turn), turn)
+  let seen = ""
+  const service = createCompaction({ key, runTurn: async function* (summaryTurn) { seen = summaryTurn.history[0].text; yield { type: "text", delta: "summary" }; yield { type: "done", finish: "stop" } } })
+  await service.compact(turn)
+  assert.match(seen, /\[1 image\(s\)\]/)
+  assert.doesNotMatch(seen, /AAAAAAAA/)
+})

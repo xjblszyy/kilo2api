@@ -100,6 +100,7 @@ export function createBridge({ kilo, contexts, mcp, controlURL, internalToken, t
                   name: toKilo.get(call.name) ?? `${rid}_${sanitize(call.name)}`,
                   input: parseArguments(call.arguments),
                   output: call.output ?? "",
+                  ...(call.images?.length ? { images: call.images } : {}),
                 })),
               },
         ),

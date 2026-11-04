@@ -23,3 +23,32 @@ test("bridge plugin forwards supported generation controls and fails closed on l
     delete process.env.KILO2API_INTERNAL_TOKEN
   }
 })
+
+test("bridge plugin turns images into user file parts and tool-result attachments", async () => {
+  const original = globalThis.fetch
+  process.env.KILO2API_CONTROL_URL = "http://control.test"
+  process.env.KILO2API_INTERNAL_TOKEN = "test"
+  const PNG = "data:image/png;base64,iVBORw0KGgo="
+  try {
+    globalThis.fetch = async () => new Response(JSON.stringify({ history: [
+      { role: "user", text: "", images: [{ url: PNG, mime: "image/png" }] },
+      { role: "assistant", text: "", calls: [{ id: "c1", name: "view", input: {}, output: "shot", images: [{ url: PNG, mime: "image/png" }] }] },
+    ] }))
+    const { Kilo2ApiBridge } = await import("./kilo2api-bridge.js")
+    const hooks = await Kilo2ApiBridge()
+    const template = { info: { id: "m", sessionID: "s", role: "user" }, parts: [] }
+    const output = { messages: [template] }
+    await hooks["experimental.chat.messages.transform"]({}, output)
+    const [user, assistant] = output.messages
+    assert.deepEqual(user.parts.map((p) => p.type), ["text", "file"])
+    assert.equal(user.parts[0].text, "(image)")
+    assert.deepEqual({ mime: user.parts[1].mime, url: user.parts[1].url }, { mime: "image/png", url: PNG })
+    const attachment = assistant.parts[0].state.attachments[0]
+    assert.deepEqual({ type: attachment.type, mime: attachment.mime, url: attachment.url }, { type: "file", mime: "image/png", url: PNG })
+    assert.equal(new Set([...user.parts, attachment].map((p) => p.id)).size, 3)
+  } finally {
+    globalThis.fetch = original
+    delete process.env.KILO2API_CONTROL_URL
+    delete process.env.KILO2API_INTERNAL_TOKEN
+  }
+})

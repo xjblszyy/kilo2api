@@ -8,7 +8,8 @@ const chat = (extra = {}) => ({ messages: [{ role: "user", content: "hello" }], 
 const response = (extra = {}) => ({ input: "hello", ...extra })
 
 test("rejects unsupported content and tool semantics instead of silently losing input", () => {
-  assert.throws(() => parseChat(chat({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "x" } }] }] }), defaults), /content/)
+  assert.throws(() => parseChat(chat({ messages: [{ role: "user", content: [{ type: "input_audio", input_audio: { data: "x" } }] }] }), defaults), /content/)
+  assert.throws(() => parseChat(chat({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: "file:///etc/passwd" } }] }] }), defaults), /image/)
   assert.throws(() => parseChat(chat({ tools: [{ type: "web_search" }] }), defaults), /tool/)
   assert.doesNotThrow(() => parseResponses(response({ parallel_tool_calls: true }), defaults, new Map()))
   assert.throws(() => parseResponses(response({ parallel_tool_calls: "yes" }), defaults, new Map()), /parallel_tool_calls/)
@@ -194,4 +195,19 @@ test("tool calls return in the declared shape: custom_tool_call input and restor
   assert.ok(types.includes("response.custom_tool_call_input.delta") && types.includes("response.custom_tool_call_input.done"))
   assert.equal(frames.find((f) => f.type === "response.custom_tool_call_input.done").input, "ls -la")
   assert.equal(frames.find((f) => f.type === "response.output_item.added" && f.item.type === "custom_tool_call").item.input, "")
+})
+
+const PNG = "data:image/png;base64,iVBORw0KGgo="
+test("images in user messages and tool outputs are carried, not rejected", () => {
+  const r = parseResponses({ input: [
+    { role: "user", content: [{ type: "input_text", text: "what is this?" }, { type: "input_image", image_url: PNG, detail: "auto" }] },
+    { type: "function_call", call_id: "v1", name: "view_image", arguments: "{}" },
+    { type: "function_call_output", call_id: "v1", output: [{ type: "input_image", image_url: "https://example.com/shot.jpg" }, { type: "input_text", text: "screenshot" }] },
+  ] }, defaults, new Map())
+  assert.deepEqual(r.history[0], { role: "user", text: "what is this?", images: [{ url: PNG, mime: "image/png" }] })
+  assert.deepEqual(r.history[1].calls[0].images, [{ url: "https://example.com/shot.jpg", mime: "image/jpeg" }])
+  assert.equal(r.history[1].calls[0].output, "screenshot")
+  const c = parseChat(chat({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: PNG } }] }] }), defaults)
+  assert.deepEqual(c.history[0].images, [{ url: PNG, mime: "image/png" }])
+  assert.throws(() => parseResponses({ input: [{ role: "user", content: [{ type: "input_image", file_id: "file_1" }] }] }, defaults, new Map()), /file_id/)
 })
