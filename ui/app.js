@@ -313,10 +313,29 @@ function chatgptQuotaLine(q) {
   if (!c) return `${badge("未知")}<div class="quota-meta">未查询到 ChatGPT 绑定状态</div>`;
   if (c.state !== "connected") return `${badge(c.state === "error" ? "需重新绑定" : "未绑定", "bad")}<div class="quota-meta">${esc(c.errorMessage || "请在 app.kilo.ai/byok 绑定 ChatGPT")}</div>`;
   const limited = chatgptLimit(q);
-  const link = '<a href="https://chatgpt.com/settings/usage" target="_blank" rel="noopener noreferrer">查看剩余额度 ↗</a>';
   return limited
-    ? `${badge("额度已用尽", "bad")}<div class="quota-meta" title="${esc(date(limited.until))}">${limited.exact ? "预计" : "约"} ${esc(until(limited.until))} 后恢复 · 暂停调度</div><div class="quota-meta">${link}</div>`
-    : `${badge("额度正常", "good")}<div class="quota-meta">未触发套餐上限 · ${link}</div>`;
+    ? `${badge("额度已用尽", "bad")}<div class="quota-meta" title="${esc(date(limited.until))}">${limited.exact ? "预计" : "约"} ${esc(until(limited.until))} 后恢复 · 暂停调度</div>`
+    : "";
+}
+// One remaining-quota bar for a ChatGPT usage window (5h / 7d).
+function windowBar(label, w) {
+  const known = typeof w?.remainingPercent === "number";
+  const left = known ? Math.max(0, Math.min(100, w.remainingPercent)) : 0;
+  return `<div class="quota-line" title="${esc(`${label}窗口；重置：${date(w?.resetAt)}`)}"><span>${label}</span><div class="track" ${known ? `role="progressbar" aria-label="${label}剩余额度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${left}"` : 'aria-label="额度未知"'}><div class="${known ? `fill${left <= 15 ? " high" : ""}` : "unknown"}" ${known ? `style="width:${left}%"` : ""}></div></div><span class="numeric">${known ? `剩 ${Math.round(left)}%` : "未知"}</span></div>${known && w.resetAt ? `<div class="quota-meta" title="${esc(date(w.resetAt))}">${label}重置剩余：${esc(until(w.resetAt))}</div>` : ""}`;
+}
+const usd = (value) => typeof value === "number" ? `$${value < 1 ? value.toFixed(4) : value.toFixed(2)}` : "未知";
+// The ChatGPT subscription quota cell: read from the account's imported
+// ChatGPT credential; without one, offer the import.
+function chatgptUsageView(account) {
+  const q = account.quota, cred = account.chatgptCredential, u = q?.chatgptUsage;
+  const cost = account.cost ?? {};
+  const costLine = `<div class="quota-meta">已用（按 API 价折算）5h ${esc(usd(cost.last5h?.usd))} · 7d ${esc(usd(cost.last7d?.usd))}</div>`;
+  if (!cred?.imported) return `<div class="actions">${button("导入 ChatGPT 凭证", "chatgpt-import", account.id, "small primary")}</div><div class="quota-meta">导入后显示 5h / 7d 剩余额度与积分</div>${costLine}`;
+  if (cred.expired || u?.error === "credential_rejected")
+    return `${badge(cred.expired ? "凭证已过期" : "凭证被拒绝", "bad")}<div class="actions">${button("重新导入", "chatgpt-import", account.id, "small")}</div>${costLine}`;
+  if (!u || u.error) return `${badge(cred.plan ? `ChatGPT ${cred.plan}` : "ChatGPT")}<div class="quota-meta">${u?.error ? "额度查询失败，稍后重试" : "点击“查询状态”读取额度"}</div>${costLine}`;
+  const credits = u.credits?.unlimited ? "不限" : typeof u.credits?.balance === "number" ? num(u.credits.balance) : "未知";
+  return `<div class="quota">${windowBar("5h", u.primary)}${windowBar("7d", u.secondary)}</div><div class="quota-meta">${esc(u.plan ? `ChatGPT ${u.plan}` : "ChatGPT")} · 积分 ${esc(credits)}${u.limitReached ? " · 已触发上限" : ""}</div>${costLine}`;
 }
 function modelLimitLines(q) {
   return Object.entries(q?.modelLimits ?? {})
@@ -324,9 +343,10 @@ function modelLimitLines(q) {
     .map(([model, limit]) => `<div class="quota-meta" title="${esc(date(limit))}">${badge("模型额度用尽", "bad")} ${esc(model)} · 约 ${esc(until(limit))} 后恢复</div>`)
     .join("");
 }
-function quotaBalance(q) {
+function quotaBalance(account) {
+  const q = account.quota;
   const balance = typeof q?.balance === "number" ? `$${num(q.balance)}` : "未知";
-  return `${chatgptQuotaLine(q)}${modelLimitLines(q)}<div class="quota-meta">Kilo 余额 ${esc(balance)}（BYOK 不扣）</div>`;
+  return `${chatgptUsageView(account)}${chatgptQuotaLine(q)}${modelLimitLines(q)}<div class="quota-meta">Kilo 余额 ${esc(balance)}（BYOK 不扣）</div>`;
 }
 function quotaBars(q) {
   const s = byokState(q);
@@ -350,7 +370,7 @@ function accountRows(list) {
   return list
     .map(
       (a) =>
-        `<tr><td><div class="identity"><div class="account-icon">${icon("accounts")}</div><div><button class="link-button" data-action="detail" data-id="${esc(a.id)}"><strong>${esc(a.name || a.id)}</strong></button><small>${esc(a.email || "邮箱未提供")}</small></div></div></td><td>${badge(a.quota?.email || a.email ? "Kilo" : "Kilo · 未查询")}<div class="quota-meta">${a.enabled === true ? "已启用" : a.enabled === false ? "已禁用" : "启用状态未知"}</div></td><td>${runtime(a)}</td><td>${quotaBars(a.quota)}<div class="quota-meta">更新 ${esc(date(a.quotaCheckedAt || a.quota?.checkedAt))}</div></td><td>${quotaBalance(a.quota)}</td><td>${esc(a.proxyId ? proxies()?.find((p) => p.id === a.proxyId)?.name || a.proxyId : "直连")}</td><td><div class="actions">${button("查询状态", "quota-inline", a.id, "small")}${button("管理", "detail", a.id, "small")}</div></td></tr>`,
+        `<tr><td><div class="identity"><div class="account-icon">${icon("accounts")}</div><div><button class="link-button" data-action="detail" data-id="${esc(a.id)}"><strong>${esc(a.name || a.id)}</strong></button><small>${esc(a.email || "邮箱未提供")}</small></div></div></td><td>${badge(a.quota?.email || a.email ? "Kilo" : "Kilo · 未查询")}<div class="quota-meta">${a.enabled === true ? "已启用" : a.enabled === false ? "已禁用" : "启用状态未知"}</div></td><td>${runtime(a)}</td><td>${quotaBars(a.quota)}<div class="quota-meta">更新 ${esc(date(a.quotaCheckedAt || a.quota?.checkedAt))}</div></td><td>${quotaBalance(a)}</td><td>${esc(a.proxyId ? proxies()?.find((p) => p.id === a.proxyId)?.name || a.proxyId : "直连")}</td><td><div class="actions">${button("查询状态", "quota-inline", a.id, "small")}${button("管理", "detail", a.id, "small")}</div></td></tr>`,
     )
     .join("");
 }
@@ -710,7 +730,7 @@ function detail(account) {
   const q = account.quota;
   modal(
     account.name || account.id,
-    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("ChatGPT 账号", q?.chatgpt?.email)}${kv("ChatGPT 绑定时间", date(q?.chatgpt?.connectedAt))}${kv("ChatGPT 额度", chatgptLimit(q) ? `已用尽，${date(chatgptLimit(q).until)} 前暂停调度` : q?.chatgpt?.state === "connected" ? "未触发套餐上限（剩余量请到 chatgpt.com/settings/usage 查看）" : null)}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
+    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("ChatGPT 账号", q?.chatgpt?.email)}${kv("ChatGPT 绑定时间", date(q?.chatgpt?.connectedAt))}${kv("ChatGPT 凭证", account.chatgptCredential?.imported ? `${account.chatgptCredential.email || "已导入"} · ${account.chatgptCredential.plan || "未知套餐"} · ${account.chatgptCredential.expired ? "已过期" : `有效至 ${date(account.chatgptCredential.expiresAt)}`}` : "未导入")}${kv("5h 剩余", typeof q?.chatgptUsage?.primary?.remainingPercent === "number" ? `${q.chatgptUsage.primary.remainingPercent}%，${date(q.chatgptUsage.primary.resetAt)} 重置` : null)}${kv("7d 剩余", typeof q?.chatgptUsage?.secondary?.remainingPercent === "number" ? `${q.chatgptUsage.secondary.remainingPercent}%，${date(q.chatgptUsage.secondary.resetAt)} 重置` : null)}${kv("积分", q?.chatgptUsage?.credits ? (q.chatgptUsage.credits.unlimited ? "不限" : num(q.chatgptUsage.credits.balance)) : null)}${kv("已用（按 API 价折算）", account.cost?.last7d ? `5h ${usd(account.cost.last5h?.usd)} · 7d ${usd(account.cost.last7d.usd)}（${num(account.cost.last7d.requests)} 次请求）` : null)}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button(account.chatgptCredential?.imported ? "更新 ChatGPT 凭证" : "导入 ChatGPT 凭证", "chatgpt-import", account.id)}${account.chatgptCredential?.imported ? button("移除 ChatGPT 凭证", "chatgpt-remove", account.id) : ""}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
   );
   const verify = document.createElement("button");
   verify.type = "button";
@@ -720,7 +740,7 @@ function detail(account) {
   dialog.querySelector(".actions").append(verify);
   const summary = document.createElement("div");
   summary.className = "note";
-  summary.innerHTML = quotaBalance(q);
+  summary.innerHTML = quotaBalance(account);
   dialog.querySelector(".modal-body").prepend(summary);
   if (account.authState === "legacy") {
     for (const action of ["login", "stop", "delete"]) {
@@ -816,6 +836,29 @@ function showLoginJob(id, initial) {
       b.disabled = false;
     }
   };
+}
+// Import a read-only ChatGPT credential for an account (sub2api export,
+// Codex auth.json or an access token). Used only to read subscription usage.
+function chatgptImportModal(id) {
+  const account = accounts()?.find((item) => String(item.id) === String(id));
+  formModal(
+    `导入 ChatGPT 凭证 · ${account?.name || "所选账号"}`,
+    `<div class="note">只用于读取该账号 ChatGPT 订阅的 5h / 7d 剩余额度和积分，不用于推理。支持 sub2api 导出文件、Codex <code>auth.json</code> 或 access token。凭证加密保存，不会在页面或接口中返回；refresh token 不会保存，access token 过期后请重新导入。${account?.quota?.chatgpt?.email ? `<br>必须是该 Kilo 账号绑定的 ChatGPT：<strong>${esc(account.quota.chatgpt.email)}</strong>` : ""}</div><label>选择文件<input type="file" name="file" accept=".json,.txt,application/json,text/plain"></label><label>或粘贴凭证内容<textarea name="data" rows="6" spellcheck="false" autocomplete="off" placeholder="粘贴 JSON 或 access token；不会输出到日志"></textarea></label>`,
+    "导入并查询额度",
+    async (form, signal) => {
+      let source = form.elements.data.value;
+      if (form.elements.file.files[0]) source = await form.elements.file.files[0].text();
+      if (!source.trim()) throw new Error("请选择文件或粘贴凭证内容。");
+      let data = source.trim();
+      if (/^[[{]/.test(data)) { try { data = JSON.parse(data); } catch { throw new Error("JSON 格式无效。"); } }
+      await api(`${accountPath(id)}/chatgpt`, { method: "POST", body: { data }, signal });
+      if (signal.aborted) return;
+      form.reset();
+      closeModal();
+      toast("ChatGPT 凭证已导入");
+      await load();
+    },
+  );
 }
 function importModal(type) {
   const isAccount = type === "account";
@@ -1032,6 +1075,18 @@ async function action(name, id, target) {
         showLoginJob(id, job);
         await load();
       }
+      break;
+    }
+    case "chatgpt-import": {
+      chatgptImportModal(id);
+      break;
+    }
+    case "chatgpt-remove": {
+      confirmAction("移除 ChatGPT 凭证", "移除后不再显示该账号的 5h / 7d 额度和积分；不影响推理和 Kilo 授权。", async () => {
+        await api(`${accountPath(id)}/chatgpt`, { method: "DELETE" });
+        toast("已移除 ChatGPT 凭证");
+        await load();
+      });
       break;
     }
     case "quota":

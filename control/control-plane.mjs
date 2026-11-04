@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { RequestError, sendJSON, sendError } from "./openai.mjs"
 import { normalizeAccountImport, parseProxyImport, kiloIdentity } from "./imports.mjs"
 import { totalInputTokens } from "./openai.mjs"
+import { parseChatGptCredential } from "./quota.mjs"
 
 const failure = (status, code, message) => Object.assign(new RequestError(message), { status, code })
 const identityHash = (id) => createHash("sha256").update(id).digest("hex")
@@ -17,7 +18,26 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
   const locks = new Set()
   const live = new Map()
   const lastUsed = new Map()
-  const accountView = (account) => ({ ...account, runtime: runtimes.status(account.id) })
+  // USD value of what this account consumed, at the gateway's official
+  // per-token API prices (BYOK traffic itself is billed to the subscription).
+  const costSince = (account, ms) => {
+    const pricing = account.quota?.pricing
+    if (!pricing) return null
+    let usd = 0, requests = 0, unpriced = 0
+    for (const row of store.usageByModelSince(account.id, new Date(Date.now() - ms).toISOString())) {
+      requests += row.requests
+      const price = pricing[row.model]
+      if (!price) { unpriced += row.requests; continue }
+      const cached = Math.min(row.cachedTokens, row.inputTokens)
+      usd += (row.inputTokens - cached) * price.input + cached * price.cacheRead + row.outputTokens * price.output
+    }
+    return { usd: Math.round(usd * 1e6) / 1e6, requests, unpriced }
+  }
+  const chatgptView = (id) => {
+    const auth = store.getChatGptAuth(id)
+    return auth ? { imported: true, email: auth.email, plan: auth.plan, expiresAt: auth.expires, expired: Boolean(auth.expires && auth.expires <= Date.now()), importedAt: auth.importedAt } : { imported: false }
+  }
+  const accountView = (account) => ({ ...account, runtime: runtimes.status(account.id), chatgptCredential: chatgptView(account.id), cost: { last5h: costSince(account, 5 * 3600_000), last7d: costSince(account, 7 * 86400_000) } })
   const assertIdle = (id) => {
     if (locks.has(id) || runtimes.busy(id) || (live.get(id) ?? 0) > 0) throw failure(409, "account_busy", "account has active requests or authorization")
   }
@@ -77,7 +97,8 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
   }
 
   async function refreshQuota(id) {
-    const snapshot = await quota.query(await authOptions(store.getAccount(id)))
+    const chatgpt = store.getChatGptAuth(id)
+    const snapshot = await quota.query({ ...await authOptions(store.getAccount(id)), ...(chatgpt && !(chatgpt.expires && chatgpt.expires <= Date.now()) ? { chatgpt } : {}) })
     store.updateAccount(id, { quota: snapshot, quotaCheckedAt: new Date().toISOString(), plan: "kilo", ...(snapshot.email ? { email: snapshot.email } : {}), ...(snapshot.authInvalid ? { lastError: "kilo_token_invalid" } : {}) })
     return snapshot
   }
@@ -229,7 +250,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       }
     }
 
-    const match = path.match(/^\/admin\/control\/accounts\/([\w-]+)(?:\/(login|quota|credits|reset|start|stop|verify))?$/)
+    const match = path.match(/^\/admin\/control\/accounts\/([\w-]+)(?:\/(login|quota|credits|reset|start|stop|verify|chatgpt))?$/)
     if (!match) return sendError(res, { status: 404, code: "not_found", message: "not found" })
     const [, id, action] = match
     if (hidden.has(id)) return sendError(res, { status: 404, code: "account_not_found", message: "account not found" })
@@ -338,6 +359,22 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       return sendJSON(res, 200, { quota: await refreshQuota(id) })
     }
     if (["credits", "reset"].includes(action)) throw failure(410, "unsupported_for_kilo", "Kilo 账号不支持 ChatGPT Credits 开关或重置卡操作")
+    if (action === "chatgpt") {
+      if (method === "DELETE") {
+        store.setChatGptAuth(id, null)
+        if (account.quota) store.updateAccount(id, { quota: { ...account.quota, chatgptUsage: null } })
+        store.audit({ accountId: id, action: "chatgpt_credential.delete", status: "completed" })
+        return sendJSON(res, 200, { account: accountView(store.getAccount(id)) })
+      }
+      if (method !== "POST") throw new RequestError("unsupported method")
+      const body = object(await readJSON(req))
+      // Only the ChatGPT identity linked to this Kilo account is accepted.
+      const credential = parseChatGptCredential(body.data, { email: account.quota?.chatgpt?.email ?? undefined })
+      store.setChatGptAuth(id, { ...credential, importedAt: Date.now() })
+      store.audit({ accountId: id, action: "chatgpt_credential.import", status: "completed", details: { email: credential.email, plan: credential.plan } })
+      try { await refreshQuota(id) } catch { /* imported; status refresh can be retried */ }
+      return sendJSON(res, 200, { account: accountView(store.getAccount(id)) })
+    }
     if ((method === "PATCH" && action === "credits") || (method === "POST" && action === "reset")) {
       const body = object(await readJSON(req))
       if (body.confirm !== true || typeof body.requestId !== "string" || !/^[a-zA-Z0-9_-]{16,100}$/.test(body.requestId)) throw new RequestError("operation requires confirm=true and a unique requestId")

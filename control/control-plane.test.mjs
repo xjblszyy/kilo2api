@@ -314,3 +314,24 @@ test("a ChatGPT per-model usage limit parks only that model on that account", as
   assert.throws(() => plane.selectAccount({ model: "test" }, a.id), (err) => err.code === "chatgpt_usage_limit")
   assert.equal(plane.selectAccount({ model: "other" }).accountId, a.id)
 })
+
+test("ChatGPT credential import is identity-checked, encrypted, summarized and never returned", async (t) => {
+  const tokenFor = (email) => `h.${Buffer.from(JSON.stringify({ iss: "https://auth.openai.com", exp: Math.floor(Date.now() / 1000) + 86400, "https://api.openai.com/auth": { chatgpt_account_id: "acct", chatgpt_plan_type: "plus" }, "https://api.openai.com/profile": { email } })).toString("base64url")}.SIGNATURE`
+  const token = tokenFor("me@example.com")
+  let queried
+  const { request, store } = fixture(t, { quota: { query: async (options) => { queried = options; return { provider: "kilo", chatgpt: { state: "connected", email: "me@example.com" }, chatgptUsage: { primary: { remainingPercent: 89 } }, pricing: { test: { input: 0.000002, output: 0.00001, cacheRead: 0.0000002 } }, errors: [] } } } })
+  const account = store.createAccount({ name: "a", authState: "ready" })
+  store.updateAccount(account.id, { quota: { provider: "kilo", chatgpt: { state: "connected", email: "me@example.com" } } })
+  await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/chatgpt`, { data: tokenFor("someone-else@example.com") }), (e) => e.code === "chatgpt_identity_mismatch")
+  const imported = await request("POST", `/admin/control/accounts/${account.id}/chatgpt`, { data: { type: "sub2api-data", accounts: [{ credentials: { access_token: token, refresh_token: "rt.PRIVATE" } }] } })
+  assert.deepEqual({ ...imported.body.account.chatgptCredential, importedAt: 0, expiresAt: 0 }, { imported: true, email: "me@example.com", plan: "plus", expiresAt: 0, expired: false, importedAt: 0 })
+  assert.equal(queried.chatgpt.accountId, "acct")
+  assert.doesNotMatch(JSON.stringify(imported.body), /SIGNATURE|rt\.PRIVATE/)
+  assert.doesNotMatch(JSON.stringify(store.getChatGptAuth(account.id)), /rt\.PRIVATE/)
+  store.recordUsage({ accountId: account.id, protocol: "responses", model: "test", status: "completed", inputTokens: 1000, cachedTokens: 600, outputTokens: 100 })
+  const view = (await request("GET", "/admin/control/accounts")).body.accounts[0]
+  assert.equal(view.cost.last5h.usd, 0.00192)
+  assert.equal(view.cost.last7d.requests, 1)
+  await request("DELETE", `/admin/control/accounts/${account.id}/chatgpt`)
+  assert.equal(store.getChatGptAuth(account.id), null)
+})

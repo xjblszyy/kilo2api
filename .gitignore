@@ -19,3 +19,9 @@ node_modules/
 /skills-lock.json
 /docs/acc-and-hait-c2a/
 /.run/
+
+# Credential exports dropped into the repo (sub2api / Codex auth files) — never commit
+/docs/*.json
+*-import-oauth-*.json
+*auth*.json
+!package*.json

@@ -61,6 +61,7 @@ export function createControlStore(options = {}) {
     CREATE TABLE IF NOT EXISTS proxies(id TEXT PRIMARY KEY, data TEXT NOT NULL, secret TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS accounts(id TEXT PRIMARY KEY, proxy_id TEXT REFERENCES proxies(id) ON DELETE RESTRICT, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS account_auth(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, secret TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS chatgpt_auth(account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE, secret TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS usage(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS audit(id TEXT PRIMARY KEY, data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS actions(request_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, action TEXT NOT NULL, data TEXT NOT NULL);
@@ -178,6 +179,29 @@ export function createControlStore(options = {}) {
       row("accounts", id)
       const found = db.prepare("SELECT secret FROM account_auth WHERE account_id=?").get(id)
       return found ? JSON.parse(decrypt(found.secret, `auth:${id}`)) : null
+    },
+    // Read-only ChatGPT credentials used only to show subscription usage; never
+    // used for inference and never returned by the API.
+    setChatGptAuth(id, auth) {
+      row("accounts", id)
+      if (auth === null) { db.prepare("DELETE FROM chatgpt_auth WHERE account_id=?").run(id); return }
+      if (!object(auth)) invalid()
+      db.prepare("INSERT INTO chatgpt_auth(account_id,secret) VALUES(?,?) ON CONFLICT(account_id) DO UPDATE SET secret=excluded.secret").run(id, encrypt(json(auth, 65536), `chatgpt:${id}`))
+    },
+    getChatGptAuth(id) {
+      row("accounts", id)
+      const found = db.prepare("SELECT secret FROM chatgpt_auth WHERE account_id=?").get(id)
+      return found ? JSON.parse(decrypt(found.secret, `chatgpt:${id}`)) : null
+    },
+    // Token totals per model for one account since an ISO timestamp.
+    usageByModelSince(accountId, since) {
+      text(accountId, 256); text(since, 64)
+      return db.prepare(`SELECT json_extract(data,'$.model') AS model,
+        COALESCE(SUM(json_extract(data,'$.inputTokens')),0) AS inputTokens,
+        COALESCE(SUM(json_extract(data,'$.cachedTokens')),0) AS cachedTokens,
+        COALESCE(SUM(json_extract(data,'$.outputTokens')),0) AS outputTokens,
+        COUNT(*) AS requests
+        FROM usage WHERE json_extract(data,'$.accountId')=? AND json_extract(data,'$.createdAt')>=? GROUP BY model`).all(accountId, since)
     },
     createProxy(input) {
       if (!object(input)) invalid()
