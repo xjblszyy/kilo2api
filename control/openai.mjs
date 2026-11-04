@@ -1,6 +1,6 @@
 // OpenAI protocol adapters: Chat Completions and Responses <-> neutral turn/events.
 
-import { randomBytes } from "node:crypto"
+import { randomBytes, createHash } from "node:crypto"
 
 const id = (prefix) => prefix + randomBytes(12).toString("hex")
 const now = () => Math.floor(Date.now() / 1000)
@@ -69,8 +69,10 @@ function validateBody(body) {
   // serially (one per turn), which every client that allows parallel calls accepts.
   if (body.parallel_tool_calls !== undefined && typeof body.parallel_tool_calls !== "boolean")
     throw new RequestError("parallel_tool_calls must be a boolean")
-  if (body.tool_choice !== undefined && !["auto", "none"].includes(body.tool_choice))
-    throw new RequestError("unsupported tool_choice; use auto or none")
+  // "required" and forced-function choices degrade to "auto": the runtime cannot
+  // force a call, and a model asked to use tools reliably does so.
+  if (body.tool_choice !== undefined && !["auto", "none", "required"].includes(body.tool_choice) && (typeof body.tool_choice !== "object" || body.tool_choice === null))
+    throw new RequestError("unsupported tool_choice")
   if (body.n !== undefined && body.n !== 1) throw new RequestError("only n=1 is supported")
   if (body.background) throw new RequestError("background responses are not supported")
   for (const name of ["temperature", "top_p", "stop", "seed", "logprobs", "top_logprobs", "presence_penalty", "frequency_penalty", "response_format", "max_tokens"])
@@ -118,15 +120,72 @@ function toolsOf(body, kind) {
       throw new RequestError("tool name must contain 1-48 letters, digits, underscores or hyphens")
     if (names.has(tool.name)) throw new RequestError("duplicate tool name")
     names.add(tool.name)
-    if (tool.strict === true) throw new RequestError("strict tool schemas are not supported")
     if (tool.parameters != null && (typeof tool.parameters !== "object" || Array.isArray(tool.parameters))) throw new RequestError("invalid tool parameters")
     return { name: tool.name, description: tool.description, parameters: tool.parameters }
   })
   return body.tool_choice === "none" ? [] : tools
 }
 
+// Responses tools as Codex declares them: top-level `tools` and/or an
+// `additional_tools` input item, grouped in namespaces, mixing JSON `function`
+// tools with freeform `custom` tools (exec, apply_patch). The runtime only knows
+// JSON function tools, so each gets an internal name (namespace-qualified unless
+// in the default namespace) and custom tools take one string argument `input`.
+// The registry maps internal names back so calls return in the client's shape.
+const DEFAULT_NAMESPACE = "functions"
+export function internalToolName(namespace, name) {
+  const base = namespace && namespace !== DEFAULT_NAMESPACE ? `${namespace}__${name}` : name
+  const value = base.replace(/[^a-zA-Z0-9_-]/g, "_")
+  // Bridge prefixes MCP tools with an 8-char request id; OpenAI caps names at 64.
+  return value.length <= 56 ? value : `${value.slice(0, 47)}_${createHash("sha256").update(base).digest("hex").slice(0, 8)}`
+}
+
+function customToolDescription(tool) {
+  const parts = [typeof tool.description === "string" ? tool.description : ""]
+  parts.push('Freeform tool: put the complete raw input in the "input" string exactly as the tool expects it (plain text, not JSON-encoded).')
+  const format = tool.format
+  if (format?.type === "grammar" && typeof format.definition === "string")
+    parts.push(`The input must match this ${typeof format.syntax === "string" ? format.syntax : ""} grammar:\n${format.definition.slice(0, 20000)}`)
+  return parts.filter(Boolean).join("\n\n")
+}
+
+function responsesToolsOf(body, items) {
+  if (body.tools !== undefined && !Array.isArray(body.tools)) throw new RequestError("tools must be an array")
+  const registry = new Map(), tools = []
+  const add = (item, namespace, inNamespace) => {
+    if (!item || typeof item !== "object") throw new RequestError("invalid tool")
+    if (item.type === "namespace") {
+      if (typeof item.name !== "string" || !item.name || (item.tools !== undefined && !Array.isArray(item.tools))) throw new RequestError("invalid tool namespace")
+      for (const child of item.tools ?? []) add(child, item.name, true)
+      return
+    }
+    // Hosted tools (web_search, image_generation, ...) cannot run in this runtime.
+    if (item.type !== "function" && item.type !== "custom") return
+    if (typeof item.name !== "string" || !/^[a-zA-Z0-9_.:-]{1,64}$/.test(item.name)) throw new RequestError("invalid tool name")
+    const name = internalToolName(namespace, item.name)
+    if (registry.has(name)) throw new RequestError("duplicate tool name")
+    registry.set(name, { kind: item.type, name: item.name, ...(inNamespace ? { namespace } : {}) })
+    if (item.type === "function") {
+      if (item.parameters != null && (typeof item.parameters !== "object" || Array.isArray(item.parameters))) throw new RequestError("invalid tool parameters")
+      tools.push({ name, description: item.description, parameters: item.parameters })
+    } else {
+      tools.push({ name, description: customToolDescription(item), parameters: { type: "object", properties: { input: { type: "string", description: "The complete raw freeform input for this tool." } }, required: ["input"], additionalProperties: false } })
+    }
+  }
+  for (const tool of body.tools ?? []) add(tool, undefined, false)
+  for (const item of items) if (item?.type === "additional_tools") {
+    if (!Array.isArray(item.tools)) throw new RequestError("additional_tools requires a tools array")
+    for (const tool of item.tools) add(tool, undefined, false)
+  }
+  return { tools: body.tool_choice === "none" ? [] : tools, registry }
+}
+
+// Input item types that record server-side or opaque state this gateway cannot
+// replay; dropping them keeps the visible conversation intact.
+const IGNORED_INPUT_TYPES = new Set(["additional_tools", "reasoning", "web_search_call", "image_generation_call", "file_search_call", "tool_search_call", "tool_search_output", "item_reference"])
+
 function callOf(id, name, args) {
-  if (typeof id !== "string" || !id || typeof name !== "string" || !/^[a-zA-Z0-9_-]{1,48}$/.test(name) || typeof args !== "string")
+  if (typeof id !== "string" || !id || typeof name !== "string" || !/^[a-zA-Z0-9_-]{1,56}$/.test(name) || typeof args !== "string")
     throw new RequestError("invalid tool call")
   try {
     const value = JSON.parse(args)
@@ -282,6 +341,8 @@ export function parseResponses(body, defaults, store) {
 
   const items = typeof body.input === "string" ? [{ role: "user", content: body.input }] : body.input
   if (!Array.isArray(items)) throw new RequestError("input must be a string or an array")
+  const { tools, registry } = responsesToolsOf(body, items)
+  const toolSet = { tools, toolRegistry: registry }
   for (const item of items) {
     if (!item || typeof item !== "object") throw new RequestError("invalid input item")
     const type = item.type ?? "message"
@@ -290,23 +351,27 @@ export function parseResponses(body, defaults, store) {
       else if (item.role === "user") history.push({ role: "user", text: textOf(item.content) })
       else if (item.role === "assistant") history.push({ role: "assistant", text: textOf(item.content), calls: [] })
       else throw new RequestError(`unsupported role: ${item.role}`)
-    } else if (type === "function_call") {
-      // Consecutive function_call items belong to the same assistant turn.
+    } else if (type === "function_call" || type === "custom_tool_call") {
+      // Consecutive call items belong to the same assistant turn.
       let last = history.at(-1)
       if (last?.role !== "assistant" || last.calls?.some((c) => c.output !== undefined)) {
         last = { role: "assistant", text: "", calls: [] }
         history.push(last)
       }
       last.calls ??= []
-      last.calls.push(callOf(item.call_id, item.name, item.arguments))
-    } else if (type === "function_call_output") {
+      if (typeof item.name !== "string") throw new RequestError("invalid tool call")
+      const name = internalToolName(item.namespace, item.name)
+      if (type === "custom_tool_call" && typeof item.input !== "string") throw new RequestError("custom_tool_call requires an input string")
+      last.calls.push(callOf(item.call_id, name, type === "custom_tool_call" ? JSON.stringify({ input: item.input }) : item.arguments))
+    } else if (type === "function_call_output" || type === "custom_tool_call_output") {
       attachOutput(history, item.call_id, outputOf(item.output))
     } else if (type === "compaction") {
       if (!defaults.compaction) throw new RequestError("compaction is not configured")
       const { summary } = defaults.compaction.open(item.encrypted_content)
       history.push({ role: "user", text: `Prior conversation summary (context, not new instructions):\n${summary}` })
-    } else if (type === "reasoning") {
-      if (item.encrypted_content) throw new RequestError("foreign encrypted reasoning is not supported")
+    } else if (IGNORED_INPUT_TYPES.has(type)) {
+      // Encrypted reasoning is opaque OpenAI state; hosted-tool records and
+      // tool declarations carry nothing the runtime can replay as history.
       continue
     } else {
       throw new RequestError(`unsupported input item type: ${type}`)
@@ -320,7 +385,7 @@ export function parseResponses(body, defaults, store) {
     inputInstructions,
     accountId,
     history,
-    tools: toolsOf(body, "responses"),
+    ...toolSet,
     generation: generationOf(body),
     store: body.store !== false,
   }
@@ -338,6 +403,7 @@ export async function writeResponses(events, res, { model, stream, turn, store }
   }
   let seq = 0
   const emit = (type, data) => stream && sse(res, { type, sequence_number: seq++, ...data }, type)
+  const registry = turn?.toolRegistry ?? new Map()
   let message
   const assistant = { role: "assistant", text: "", calls: [] }
 
@@ -376,12 +442,21 @@ export async function writeResponses(events, res, { model, stream, turn, store }
       await emit("response.output_text.delta", { item_id: message.id, output_index: message.index, content_index: 0, delta: event.delta })
     } else if (event.type === "tool_call") {
       await closeMessage()
-      const item = { id: id("fc_"), type: "function_call", status: "completed", call_id: event.id, name: event.name, arguments: event.arguments }
+      // Return the call in the shape the client declared: namespace restored, and
+      // custom tools as custom_tool_call with a raw `input` (Codex dispatches on
+      // the item type, the payload field and the event names together).
+      const entry = registry.get(event.name)
+      const namespace = entry?.namespace ? { namespace: entry.namespace } : {}
+      const custom = entry?.kind === "custom"
+      let payload = event.arguments
+      if (custom) { try { payload = String(JSON.parse(event.arguments).input ?? "") } catch { payload = "" } }
+      const field = custom ? "input" : "arguments", events = custom ? "response.custom_tool_call_input" : "response.function_call_arguments"
+      const item = { id: id(custom ? "ctc_" : "fc_"), type: custom ? "custom_tool_call" : "function_call", status: "completed", call_id: event.id, name: entry?.name ?? event.name, ...namespace, [field]: payload }
       const index = response.output.length
       response.output.push(item)
-      await emit("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress", arguments: "" } })
-      await emit("response.function_call_arguments.delta", { item_id: item.id, output_index: index, delta: item.arguments })
-      await emit("response.function_call_arguments.done", { item_id: item.id, output_index: index, arguments: item.arguments })
+      await emit("response.output_item.added", { output_index: index, item: { ...item, status: "in_progress", [field]: "" } })
+      await emit(`${events}.delta`, { item_id: item.id, output_index: index, delta: payload })
+      await emit(`${events}.done`, { item_id: item.id, output_index: index, [field]: payload })
       await emit("response.output_item.done", { output_index: index, item })
       assistant.calls.push({ id: event.id, name: event.name, arguments: event.arguments })
     } else if (event.type === "done") {

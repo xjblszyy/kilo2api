@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
-import { parseChat, parseResponses, writeResponses, writeChat } from "./openai.mjs"
+import { parseChat, parseResponses, writeResponses, writeChat, internalToolName } from "./openai.mjs"
 
 const defaults = { model: "test" }
 const chat = (extra = {}) => ({ messages: [{ role: "user", content: "hello" }], ...extra })
@@ -12,7 +12,8 @@ test("rejects unsupported content and tool semantics instead of silently losing 
   assert.throws(() => parseChat(chat({ tools: [{ type: "web_search" }] }), defaults), /tool/)
   assert.doesNotThrow(() => parseResponses(response({ parallel_tool_calls: true }), defaults, new Map()))
   assert.throws(() => parseResponses(response({ parallel_tool_calls: "yes" }), defaults, new Map()), /parallel_tool_calls/)
-  assert.throws(() => parseResponses(response({ tool_choice: "required" }), defaults, new Map()), /tool_choice/)
+  assert.doesNotThrow(() => parseResponses(response({ tool_choice: "required" }), defaults, new Map()))
+  assert.throws(() => parseResponses(response({ tool_choice: "sometimes" }), defaults, new Map()), /tool_choice/)
 })
 
 test("validates malformed input as client errors", () => {
@@ -136,4 +137,61 @@ test("structured output formats become strict JSON instructions instead of error
   assert.ok(parseChat(chat({ response_format: { type: "json_schema", json_schema: { name: "x", schema } } }), defaults).instructions.includes(JSON.stringify(schema)))
   assert.throws(() => parseResponses(response({ text: { format: { type: "grammar" } } }), defaults, new Map()), /unsupported output format/)
   assert.throws(() => parseResponses(response({ text: { format: { type: "json_schema" } } }), defaults, new Map()), /requires a schema/)
+})
+
+// Codex 0.15x: tools arrive in an additional_tools item, in namespaces, mixing
+// JSON function tools and freeform custom tools.
+const codexInput = (...rest) => [
+  { type: "additional_tools", tools: [
+    { type: "namespace", name: "functions", tools: [
+      { type: "custom", name: "exec", description: "run", format: { type: "grammar", syntax: "lark", definition: "start: /.+/" } },
+      { type: "function", name: "wait", parameters: { type: "object", properties: {} }, strict: false },
+    ] },
+    { type: "namespace", name: "clock", tools: [{ type: "function", name: "sleep", parameters: { type: "object", properties: {} } }] },
+    { type: "web_search" },
+  ] },
+  { type: "message", role: "user", content: [{ type: "input_text", text: "list files" }] },
+  ...rest,
+]
+
+test("additional_tools namespaces and custom tools become runtime function tools", () => {
+  const turn = parseResponses({ input: codexInput(), tool_choice: "required", parallel_tool_calls: true }, defaults, new Map())
+  assert.deepEqual(turn.tools.map((t) => t.name), ["exec", "wait", "clock__sleep"])
+  assert.deepEqual(turn.tools[0].parameters.required, ["input"])
+  assert.match(turn.tools[0].description, /lark grammar:\nstart: \/\.\+\//)
+  assert.deepEqual(turn.toolRegistry.get("clock__sleep"), { kind: "function", name: "sleep", namespace: "clock" })
+  assert.deepEqual(turn.toolRegistry.get("exec"), { kind: "custom", name: "exec", namespace: "functions" })
+  assert.equal(internalToolName("x".repeat(40), "y".repeat(40)).length, 56)
+})
+
+test("custom and namespaced call history replays; reasoning and hosted records are skipped", () => {
+  const turn = parseResponses({ input: codexInput(
+    { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "gAAAA-foreign" },
+    { type: "custom_tool_call", call_id: "c1", name: "exec", namespace: "functions", input: "ls -la" },
+    { type: "custom_tool_call_output", call_id: "c1", output: "a.txt" },
+    { type: "function_call", call_id: "c2", name: "sleep", namespace: "clock", arguments: "{}" },
+    { type: "function_call_output", call_id: "c2", output: "slept" },
+    { type: "web_search_call", id: "ws_1", status: "completed" },
+  ) }, defaults, new Map())
+  const calls = turn.history.flatMap((m) => m.calls ?? [])
+  assert.deepEqual(calls.map((c) => [c.name, c.arguments, c.output]), [["exec", '{"input":"ls -la"}', "a.txt"], ["clock__sleep", "{}", "slept"]])
+})
+
+test("tool calls return in the declared shape: custom_tool_call input and restored namespace", async () => {
+  const turn = parseResponses({ input: codexInput() }, defaults, new Map())
+  const run = async (stream) => {
+    const res = sink()
+    await writeResponses(events([{ type: "tool_call", id: "call_x", name: "exec", arguments: JSON.stringify({ input: "ls -la" }) }, { type: "tool_call", id: "call_y", name: "clock__sleep", arguments: "{}" }, { type: "done", finish: "tool_calls" }]), res, { model: "test", turn, stream, store: new Map() })
+    return res.body
+  }
+  const output = JSON.parse(await run(false)).output
+  assert.deepEqual(output.map(({ id, ...rest }) => rest), [
+    { type: "custom_tool_call", status: "completed", call_id: "call_x", name: "exec", namespace: "functions", input: "ls -la" },
+    { type: "function_call", status: "completed", call_id: "call_y", name: "sleep", namespace: "clock", arguments: "{}" },
+  ])
+  const frames = (await run(true)).split("\n\n").filter(Boolean).map((f) => JSON.parse(f.split("\n").find((l) => l.startsWith("data:")).slice(5)))
+  const types = frames.map((f) => f.type)
+  assert.ok(types.includes("response.custom_tool_call_input.delta") && types.includes("response.custom_tool_call_input.done"))
+  assert.equal(frames.find((f) => f.type === "response.custom_tool_call_input.done").input, "ls -la")
+  assert.equal(frames.find((f) => f.type === "response.output_item.added" && f.item.type === "custom_tool_call").item.input, "")
 })
