@@ -122,3 +122,17 @@ test("Responses continuation restores account affinity", async () => {
   const next = parseResponses({ previous_response_id: JSON.parse(res.body).id, input: "next" }, defaults, store)
   assert.equal(next.accountId, "account-a")
 })
+
+test("structured output formats become strict JSON instructions instead of errors", () => {
+  const schema = { type: "object", properties: { title: { type: "string" } }, required: ["title"], additionalProperties: false }
+  const r = parseResponses(response({ instructions: "base", text: { format: { type: "json_schema", name: "thread_title", schema, strict: true } } }), defaults, new Map())
+  assert.match(r.instructions, /^base\n\n/)
+  assert.match(r.instructions, /thread_title/)
+  assert.ok(r.instructions.includes(JSON.stringify(schema)))
+  assert.match(r.instructions, /no Markdown code fences/)
+  assert.equal(parseResponses(response({ text: { format: { type: "text" }, verbosity: "low" } }), defaults, new Map()).instructions, "")
+  assert.match(parseChat(chat({ response_format: { type: "json_object" } }), defaults).instructions, /single valid JSON object/)
+  assert.ok(parseChat(chat({ response_format: { type: "json_schema", json_schema: { name: "x", schema } } }), defaults).instructions.includes(JSON.stringify(schema)))
+  assert.throws(() => parseResponses(response({ text: { format: { type: "grammar" } } }), defaults, new Map()), /unsupported output format/)
+  assert.throws(() => parseResponses(response({ text: { format: { type: "json_schema" } } }), defaults, new Map()), /requires a schema/)
+})

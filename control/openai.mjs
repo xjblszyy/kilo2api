@@ -72,8 +72,23 @@ function validateBody(body) {
   if (body.n !== undefined && body.n !== 1) throw new RequestError("only n=1 is supported")
   if (body.background) throw new RequestError("background responses are not supported")
   for (const name of ["temperature", "top_p", "stop", "seed", "logprobs", "top_logprobs", "presence_penalty", "frequency_penalty", "response_format", "max_tokens"])
-    if (body[name] != null) throw new RequestError(`unsupported parameter: ${name}`)
-  if (body.text?.format && body.text.format.type !== "text") throw new RequestError("structured text formats are not supported")
+    if (body[name] != null && name !== "response_format") throw new RequestError(`unsupported parameter: ${name}`)
+}
+
+// Structured output is emulated: the runtime bridge cannot forward OpenAI's
+// native response format, so the schema becomes a strict system instruction and
+// the model answers with raw JSON as normal text. Best effort, not a guarantee.
+export function outputFormatInstruction(body) {
+  const format = body.text?.format ?? (body.response_format ? { ...body.response_format, ...body.response_format.json_schema } : undefined)
+  if (format == null || format.type === "text") return ""
+  if (typeof format !== "object") throw new RequestError("invalid output format")
+  const rules = "Respond with ONLY the JSON value itself: no Markdown code fences, no commentary before or after, no trailing text."
+  if (format.type === "json_object") return `Output format: a single valid JSON object. ${rules}`
+  if (format.type !== "json_schema") throw new RequestError(`unsupported output format: ${String(format.type)}`)
+  if (!format.schema || typeof format.schema !== "object") throw new RequestError("json_schema output format requires a schema")
+  const schema = JSON.stringify(format.schema)
+  if (Buffer.byteLength(schema) > 65536) throw new RequestError("output schema is too large")
+  return `Output format: a single JSON value that validates against this JSON Schema${format.name ? ` (named "${String(format.name).slice(0, 64)}")` : ""}. Include every required property, use exactly the property names and types given, and add no properties the schema does not allow. ${rules}\nJSON Schema: ${schema}`
 }
 
 function generationOf(body) {
@@ -156,7 +171,7 @@ export function parseChat(body, defaults) {
   requireLastIsInput(history)
   return {
     model: normalizeModel(body.model, defaults.model),
-    instructions: instructions.join("\n\n"),
+    instructions: [...instructions, outputFormatInstruction(body)].filter(Boolean).join("\n\n"),
     history,
     tools: toolsOf(body, "chat"),
     generation: generationOf(body),
@@ -299,7 +314,7 @@ export function parseResponses(body, defaults, store) {
   else if (!history.length) throw new RequestError("no input messages")
   return {
     model: normalizeModel(body.model, defaults.model),
-    instructions: [...instructions, ...inputInstructions.map((item) => item.text)].join("\n\n"),
+    instructions: [...instructions, ...inputInstructions.map((item) => item.text), outputFormatInstruction(body)].filter(Boolean).join("\n\n"),
     inputInstructions,
     accountId,
     history,
