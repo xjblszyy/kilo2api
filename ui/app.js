@@ -337,7 +337,7 @@ function chatgptUsageView(account) {
   const credits = u.credits?.unlimited ? "不限" : typeof u.credits?.balance === "number" ? num(u.credits.balance) : "未知";
   const r = u.resetCredits;
   const resets = Number.isSafeInteger(r?.availableCount) ? `${r.availableCount} 次${r.availableCount > 0 && r.expiresAt ? `（最近 ${until(r.expiresAt)} 后到期）` : ""}` : "未知";
-  return `<div class="quota">${windowBar("5h", u.primary)}${windowBar("7d", u.secondary)}</div><div class="quota-meta">${esc(u.plan ? `ChatGPT ${u.plan}` : "ChatGPT")} · 积分 ${esc(credits)}${u.limitReached ? " · 已触发上限" : ""}</div><div class="quota-meta">重置次数：${esc(resets)}</div><div class="actions">${button("查询重置次数", "chatgpt-resets", account.id, "small")}${button("重置额度", "reset", account.id, "small danger")}</div>${costLine}`;
+  return `<div class="quota">${windowBar("5h", u.primary)}${windowBar("7d", u.secondary)}</div><div class="quota-meta">${esc(u.plan ? `ChatGPT ${u.plan}` : "ChatGPT")} · 积分 ${esc(credits)}${u.limitReached ? " · 已触发上限" : ""}</div><div class="quota-meta">重置次数：${esc(resets)}</div><div class="actions">${button("查询重置次数", "chatgpt-resets", account.id, "small")}${r?.availableCount === 0 ? "" : button("重置额度", "reset", account.id, "small danger")}</div>${costLine}`;
 }
 function modelLimitLines(q) {
   return Object.entries(q?.modelLimits ?? {})
