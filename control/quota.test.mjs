@@ -1,6 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
-import { createQuotaClient, parseByokModels, parseChatGptStatus, parseChatGptCredential, parseChatGptUsage, parsePricing, requestUpstream, tokenOf } from "./quota.mjs"
+import { createQuotaClient, parseByokModels, parseChatGptStatus, parseChatGptCredential, parseChatGptUsage, parsePricing, parseResetCredits, requestUpstream, tokenOf } from "./quota.mjs"
 
 const auth = { type: "api", key: "secret-kilo-key" }
 const models = { data: [
@@ -138,4 +138,26 @@ test("query uses the imported ChatGPT credential for subscription usage", async 
   assert.doesNotMatch(JSON.stringify(value), /chatgpt-access/)
   const rejected = await createQuotaClient({ request: async ({ url }) => url.endsWith("/wham/usage") ? { status: 401 } : { status: 200, data: {} } }).query({ auth, chatgpt: { access: "x", accountId: "y" } })
   assert.equal(rejected.chatgptUsage.error, "credential_rejected")
+})
+
+test("reset cards: count and nearest expiry; unknown stays unknown", () => {
+  assert.equal(parseResetCredits({}), null)
+  assert.deepEqual(parseResetCredits({ available_count: 0 }), { availableCount: 0 })
+  const cards = parseResetCredits({ credits: [{ status: "available", expires_at: "2026-11-20T00:00:00Z" }, { status: "available", expires_at: "2026-11-10T00:00:00Z" }, { status: "used", used: true }] })
+  assert.equal(cards.availableCount, 2)
+  assert.equal(cards.expiresAt, Date.parse("2026-11-10T00:00:00Z"))
+})
+
+test("reset checks available cards, consumes with the request id, and reports uncertainty", async () => {
+  const chatgpt = { access: "a", accountId: "acct" }
+  const calls = []
+  const ok = createQuotaClient({ request: async (o) => { calls.push(o); return o.method === "POST" ? { status: 200, data: { windows_reset: 2 } } : { status: 200, data: { available_count: 1 } } } })
+  assert.deepEqual(await ok.reset({ chatgpt, requestId: "r1" }), { status: "confirmed", windowsReset: 2, dispatched: true })
+  assert.deepEqual(calls.at(-1).body, { redeem_request_id: "r1" })
+  assert.equal(calls.at(-1).url, "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume")
+  const none = createQuotaClient({ request: async () => ({ status: 200, data: { available_count: 0 } }) })
+  await assert.rejects(none.reset({ chatgpt, requestId: "r2" }), (e) => e.code === "reset_unavailable")
+  const flaky = createQuotaClient({ request: async (o) => { if (o.method === "POST") throw new Error("network"); return { status: 200, data: { available_count: 1 } } } })
+  assert.deepEqual(await flaky.reset({ chatgpt, requestId: "r3" }), { status: "unknown", dispatched: true })
+  await assert.rejects(ok.reset({ requestId: "r4" }), (e) => e.code === "chatgpt_credential_required")
 })

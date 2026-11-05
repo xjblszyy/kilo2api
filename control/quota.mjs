@@ -4,7 +4,8 @@ import { fromRuntimeModel } from "./provider.mjs"
 
 // Read-only Kilo account endpoints. Inference never goes through here; it runs
 // in the account's Kilo runtime via the `kilo` provider (ai-gateway.kilo.ai).
-const allowed = (url) => url === "https://chatgpt.com/backend-api/wham/usage" ||
+const CHATGPT = "https://chatgpt.com/backend-api"
+const allowed = (url) => [`${CHATGPT}/wham/usage`, `${CHATGPT}/wham/rate-limit-reset-credits`, `${CHATGPT}/wham/rate-limit-reset-credits/consume`].includes(url) ||
   /^https:\/\/api\.kilo\.ai\/api\/profile(\/balance)?$/.test(url) ||
   /^https:\/\/api\.kilo\.ai\/api\/trpc\/openAiChatGpt\.status\?input=[A-Za-z0-9%._~-]{1,300}$/.test(url) ||
   /^https:\/\/ai-gateway\.kilo\.ai\/api\/v1\/(organizations\/[\w-]{1,100}\/)?models$/.test(url)
@@ -15,9 +16,11 @@ export const organizationOf = (auth) => auth?.type === "oauth" && typeof auth.ac
 
 // Secrets are supplied through curl stdin, never process arguments or stderr.
 // curl gives one transport for HTTP(S) and SOCKS5 proxies.
-export function requestUpstream({ url, token, organizationId, headers = [], proxy, signal }) {
+export function requestUpstream({ url, method = "GET", body, token, organizationId, headers = [], proxy, signal }) {
   if (typeof url !== "string" || !allowed(url)) throw new RequestError("unsupported upstream URL")
-  const lines = [`url = ${quote(url)}`, `request = "GET"`, `proxy = ${quote(proxy ?? "")}`, `header = ${quote("Accept: application/json")}`]
+  if (!["GET", "POST"].includes(method)) throw new RequestError("unsupported upstream method")
+  const lines = [`url = ${quote(url)}`, `request = ${quote(method)}`, `proxy = ${quote(proxy ?? "")}`, `header = ${quote("Accept: application/json")}`]
+  if (body !== undefined) lines.push(`header = ${quote("Content-Type: application/json")}`, `data = ${quote(JSON.stringify(body))}`)
   if (token) lines.push(`header = ${quote("Authorization: Bearer " + token)}`)
   if (organizationId) lines.push(`header = ${quote("X-KiloCode-OrganizationId: " + organizationId)}`)
   for (const header of headers) lines.push(`header = ${quote(header)}`)
@@ -138,6 +141,44 @@ export function parseChatGptUsage(data, observedAt = Date.now()) {
   }
 }
 
+// Codex rate-limit reset cards (count and nearest expiry).
+function cardExpiry(value) {
+  let timestamp
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) timestamp = value < 1e12 ? value * 1000 : value
+  else if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)) {
+    const [year, month, day] = value.slice(0, 10).split("-").map(Number)
+    if (month < 1 || month > 12 || day < 1 || day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null
+    timestamp = Date.parse(value)
+  }
+  return Number.isFinite(timestamp) && Number.isFinite(new Date(timestamp).getTime()) ? timestamp : null
+}
+
+export function parseResetCredits(value) {
+  if (!value || typeof value !== "object") return null
+  const wrappers = ["credits", "rate_limit_reset_credits", "items", "data"].map((key) => value[key])
+  const containers = [value, ...wrappers.filter((item) => item && typeof item === "object" && !Array.isArray(item))]
+  const counted = containers.find((item) => Object.hasOwn(item, "available_count"))
+  const count = counted?.available_count
+  if (counted && (!Number.isSafeInteger(count) || count < 0)) return null
+  const items = [value, ...wrappers, ...containers.map((item) => item.credits)].find(Array.isArray)
+  const validItems = items && items.every((item) => item && typeof item === "object" && !Array.isArray(item))
+  if (!validItems && !counted) return null
+  const available = validItems ? items.filter((item) => {
+    const type = item.reset_type ?? item.resetType
+    return (item.used === undefined || item.used === false) &&
+      (item.status === undefined || typeof item.status === "string" && item.status.toLowerCase() === "available") &&
+      (type === undefined || typeof type === "string" && ["codex_rate_limits", "rate_limit_reset_credit"].includes(type.toLowerCase()))
+  }) : []
+  const result = { availableCount: counted ? count : available.length }
+  const expiries = available.map((item) => cardExpiry(item.expires_at ?? item.expiresAt)).filter((expiry) => expiry !== null)
+  if (result.availableCount > 0 && expiries.length) {
+    result.expiresAt = expiries.reduce((nearest, expiry) => Math.min(nearest, expiry))
+    result.expiries = expiries
+  }
+  return result
+}
+
+
 // Official per-token prices of the OpenAI models from the gateway catalog.
 export function parsePricing(data) {
   const list = Array.isArray(data?.data) ? data.data : []
@@ -150,6 +191,11 @@ export function parsePricing(data) {
     result[fromRuntimeModel(model.id)] = { input, output, cacheRead: price(p.input_cache_read) ?? input }
   }
   return result
+}
+
+const chatgptHeadersOf = (chatgpt) => {
+  if (!chatgpt?.access || !chatgpt.accountId) throw Object.assign(new RequestError("请先导入该账号的 ChatGPT 凭证"), { status: 409, code: "chatgpt_credential_required" })
+  return [`Authorization: Bearer ${chatgpt.access}`, `ChatGPT-Account-Id: ${chatgpt.accountId}`, "User-Agent: codex_cli_rs/0.50.0"]
 }
 
 export function createQuotaClient({ request = requestUpstream } = {}) {
@@ -168,16 +214,17 @@ export function createQuotaClient({ request = requestUpstream } = {}) {
       const statusInput = encodeURIComponent(JSON.stringify({ json: organizationId ? { organizationId } : {} }))
       // Subscription usage needs the account's own ChatGPT credential (imported, read-only).
       const chatgptHeaders = chatgpt?.access ? [`Authorization: Bearer ${chatgpt.access}`, `ChatGPT-Account-Id: ${chatgpt.accountId}`, "User-Agent: codex_cli_rs/0.50.0"] : null
-      const [profile, balance, models, chatgptStatus, usage] = await Promise.all([
+      const [profile, balance, models, chatgptStatus, usage, resets] = await Promise.all([
         get(options, "https://api.kilo.ai/api/profile"),
         get(options, "https://api.kilo.ai/api/profile/balance"),
         modelsURL ? get(options, modelsURL) : Promise.resolve({ status: 0, data: null }),
         get(options, `https://api.kilo.ai/api/trpc/openAiChatGpt.status?input=${statusInput}`),
-        chatgptHeaders ? get({ proxy, headers: chatgptHeaders }, "https://chatgpt.com/backend-api/wham/usage") : Promise.resolve(null),
-      ])
+        chatgptHeaders ? get({ proxy, headers: chatgptHeaders }, `${CHATGPT}/wham/usage`) : Promise.resolve(null),
+        chatgptHeaders ? get({ proxy, headers: chatgptHeaders }, `${CHATGPT}/wham/rate-limit-reset-credits`) : Promise.resolve(null),
+      ]) 
       const errors = []
       let chatgptUsage = null
-      if (usage?.status === 200) chatgptUsage = parseChatGptUsage(usage.data)
+      if (usage?.status === 200) chatgptUsage = { ...parseChatGptUsage(usage.data), resetCredits: resets?.status === 200 ? parseResetCredits(resets.data) : null }
       else if (usage) {
         chatgptUsage = { error: usage.status === 401 || usage.status === 403 ? "credential_rejected" : "unavailable", http: usage.status, checkedAt: Date.now() }
         errors.push({ source: "chatgpt_usage", code: chatgptUsage.error, http: usage.status })
@@ -205,6 +252,26 @@ export function createQuotaClient({ request = requestUpstream } = {}) {
         checkedAt: Date.now(),
         errors,
       }
+    },
+    // Reset cards need the account's imported ChatGPT credential.
+    async resetCredits({ chatgpt, proxy }) {
+      const response = await get({ proxy, headers: chatgptHeadersOf(chatgpt) }, `${CHATGPT}/wham/rate-limit-reset-credits`)
+      if (response.status === 401 || response.status === 403) throw Object.assign(new RequestError("ChatGPT 凭证被拒绝，请重新导入"), { status: 409, code: "chatgpt_credential_rejected" })
+      const cards = response.status === 200 ? parseResetCredits(response.data) : null
+      if (!cards) throw Object.assign(new RequestError("重置次数查询失败，请稍后重试"), { status: 502, code: "reset_credits_unavailable" })
+      return { ...cards, checkedAt: Date.now() }
+    },
+    async reset({ chatgpt, proxy, requestId }) {
+      const headers = chatgptHeadersOf(chatgpt)
+      const available = await get({ proxy, headers }, `${CHATGPT}/wham/rate-limit-reset-credits`)
+      const cards = available.status === 200 ? parseResetCredits(available.data) : null
+      if (!cards || cards.availableCount < 1) throw Object.assign(new RequestError("没有确认可用的重置次数"), { status: 409, code: "reset_unavailable" })
+      try {
+        const result = await request({ proxy, headers, method: "POST", url: `${CHATGPT}/wham/rate-limit-reset-credits/consume`, body: { redeem_request_id: requestId } })
+        if (result.status >= 200 && result.status < 300 && Number.isSafeInteger(result.data?.windows_reset) && result.data.windows_reset >= 0)
+          return { status: "confirmed", windowsReset: result.data.windows_reset, dispatched: true }
+      } catch { /* A dispatched consumption must never be retried automatically. */ }
+      return { status: "unknown", dispatched: true }
     },
     async testProxy(proxy) {
       const start = Date.now()

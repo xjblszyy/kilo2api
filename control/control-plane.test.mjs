@@ -52,11 +52,57 @@ test("quota persists the Kilo snapshot and account email", async (t) => {
   assert.equal(store.getAccount(account.id).email, "me@example.com")
 })
 
-test("ChatGPT credits and reset-card operations are retired for Kilo accounts", async (t) => {
+test("credits toggle stays retired; reset needs an imported ChatGPT credential", async (t) => {
   const { request, store } = fixture(t, { quota: { reset: () => assert.fail("must not dispatch"), setCredits: () => assert.fail("must not dispatch") } })
   const account = store.createAccount({ name: "account" })
-  await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/reset`, { confirm: true, requestId: "test-request-12345678" }), (err) => err.status === 410)
   await assert.rejects(request("PATCH", `/admin/control/accounts/${account.id}/credits`, { confirm: true, enabled: true, requestId: "test-request-12345678" }), (err) => err.status === 410)
+  await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/reset`, { confirm: true, requestId: "test-request-12345678" }), (err) => err.code === "chatgpt_credential_required")
+  assert.equal(store.uncertainAction(account.id), null, "no operation is recorded before the credential check")
+})
+
+const credentialFor = (store, id, expires = Date.now() + 86400_000) => store.setChatGptAuth(id, { access: "chatgpt-access", accountId: "acct", email: "me@example.com", plan: "plus", expires })
+
+test("reset consumes once per request id with the ChatGPT credential and re-reads quota", async (t) => {
+  let resets = 0, seen
+  const { request, store } = fixture(t, { quota: { reset: async (options) => { resets++; seen = options; return { status: "confirmed", windowsReset: 2, dispatched: true } } } })
+  const account = store.createAccount({ name: "account" })
+  credentialFor(store, account.id)
+  const path = `/admin/control/accounts/${account.id}/reset`
+  await assert.rejects(request("POST", path), (err) => err.status === 400)
+  const body = { confirm: true, requestId: "test-request-12345678" }
+  const first = await request("POST", path, body)
+  await request("POST", path, body)
+  assert.equal(resets, 1)
+  assert.equal(first.body.windowsReset, 2)
+  assert.equal(seen.chatgpt.accountId, "acct")
+  assert.equal(seen.requestId, body.requestId)
+})
+
+test("an uncertain reset blocks fresh request ids until acknowledged", async (t) => {
+  let resets = 0
+  const { request, store } = fixture(t, { quota: { reset: async () => { resets++; return { status: "unknown", dispatched: true } } } })
+  const account = store.createAccount({ name: "account" })
+  credentialFor(store, account.id)
+  const path = `/admin/control/accounts/${account.id}/reset`
+  await request("POST", path, { confirm: true, requestId: "first-request-12345678" })
+  await assert.rejects(request("POST", path, { confirm: true, requestId: "second-request-12345678" }), (err) => err.status === 409)
+  assert.equal(resets, 1)
+  await request("POST", "/admin/control/actions/first-request-12345678/acknowledge", { confirm: true })
+  await request("POST", path, { confirm: true, requestId: "third-request-12345678" })
+  assert.equal(resets, 2)
+})
+
+test("reset-credits query uses the credential and refuses expired ones", async (t) => {
+  const { request, store } = fixture(t, { quota: { resetCredits: async ({ chatgpt }) => ({ availableCount: chatgpt.accountId === "acct" ? 2 : 0, expiresAt: 5, checkedAt: 1 }) } })
+  const account = store.createAccount({ name: "account" })
+  store.updateAccount(account.id, { quota: { provider: "kilo", chatgptUsage: { plan: "plus" } } })
+  await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/reset-credits`), (err) => err.code === "chatgpt_credential_required")
+  credentialFor(store, account.id, Date.now() - 1)
+  await assert.rejects(request("POST", `/admin/control/accounts/${account.id}/reset-credits`), (err) => err.code === "chatgpt_token_expired")
+  credentialFor(store, account.id)
+  const result = await request("POST", `/admin/control/accounts/${account.id}/reset-credits`)
+  assert.equal(result.body.resetCredits.availableCount, 2)
+  assert.equal(store.getAccount(account.id).quota.chatgptUsage.resetCredits.availableCount, 2)
 })
 
 test("scheduling skips accounts without a ChatGPT BYOK link for the model", async (t) => {

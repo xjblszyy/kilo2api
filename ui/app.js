@@ -335,7 +335,9 @@ function chatgptUsageView(account) {
     return `${badge(cred.expired ? "凭证已过期" : "凭证被拒绝", "bad")}<div class="actions">${button("重新导入", "chatgpt-import", account.id, "small")}</div>${costLine}`;
   if (!u || u.error) return `${badge(cred.plan ? `ChatGPT ${cred.plan}` : "ChatGPT")}<div class="quota-meta">${u?.error ? "额度查询失败，稍后重试" : "点击“查询状态”读取额度"}</div>${costLine}`;
   const credits = u.credits?.unlimited ? "不限" : typeof u.credits?.balance === "number" ? num(u.credits.balance) : "未知";
-  return `<div class="quota">${windowBar("5h", u.primary)}${windowBar("7d", u.secondary)}</div><div class="quota-meta">${esc(u.plan ? `ChatGPT ${u.plan}` : "ChatGPT")} · 积分 ${esc(credits)}${u.limitReached ? " · 已触发上限" : ""}</div>${costLine}`;
+  const r = u.resetCredits;
+  const resets = Number.isSafeInteger(r?.availableCount) ? `${r.availableCount} 次${r.availableCount > 0 && r.expiresAt ? `（最近 ${until(r.expiresAt)} 后到期）` : ""}` : "未知";
+  return `<div class="quota">${windowBar("5h", u.primary)}${windowBar("7d", u.secondary)}</div><div class="quota-meta">${esc(u.plan ? `ChatGPT ${u.plan}` : "ChatGPT")} · 积分 ${esc(credits)}${u.limitReached ? " · 已触发上限" : ""}</div><div class="quota-meta">重置次数：${esc(resets)}</div><div class="actions">${button("查询重置次数", "chatgpt-resets", account.id, "small")}${button("重置额度", "reset", account.id, "small danger")}</div>${costLine}`;
 }
 function modelLimitLines(q) {
   return Object.entries(q?.modelLimits ?? {})
@@ -730,7 +732,7 @@ function detail(account) {
   const q = account.quota;
   modal(
     account.name || account.id,
-    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("ChatGPT 账号", q?.chatgpt?.email)}${kv("ChatGPT 绑定时间", date(q?.chatgpt?.connectedAt))}${kv("ChatGPT 凭证", account.chatgptCredential?.imported ? `${account.chatgptCredential.email || "已导入"} · ${account.chatgptCredential.plan || "未知套餐"} · ${account.chatgptCredential.expired ? "已过期" : `有效至 ${date(account.chatgptCredential.expiresAt)}`}` : "未导入")}${kv("5h 剩余", typeof q?.chatgptUsage?.primary?.remainingPercent === "number" ? `${q.chatgptUsage.primary.remainingPercent}%，${date(q.chatgptUsage.primary.resetAt)} 重置` : null)}${kv("7d 剩余", typeof q?.chatgptUsage?.secondary?.remainingPercent === "number" ? `${q.chatgptUsage.secondary.remainingPercent}%，${date(q.chatgptUsage.secondary.resetAt)} 重置` : null)}${kv("积分", q?.chatgptUsage?.credits ? (q.chatgptUsage.credits.unlimited ? "不限" : num(q.chatgptUsage.credits.balance)) : null)}${kv("已用（按 API 价折算）", account.cost?.last7d ? `5h ${usd(account.cost.last5h?.usd)} · 7d ${usd(account.cost.last7d.usd)}（${num(account.cost.last7d.requests)} 次请求）` : null)}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button(account.chatgptCredential?.imported ? "更新 ChatGPT 凭证" : "导入 ChatGPT 凭证", "chatgpt-import", account.id)}${account.chatgptCredential?.imported ? button("移除 ChatGPT 凭证", "chatgpt-remove", account.id) : ""}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
+    `<div class="actions">${runtime(account)} ${badge(account.enabled === true ? "已启用" : account.enabled === false ? "已禁用" : "未知")}</div>${quotaBars(q)}<dl>${kv("账号 ID", account.id)}${kv("邮箱", q?.email || account.email)}${kv("授权状态", account.authState)}${kv("代理", account.proxyId || "直连")}${kv("状态检查时间", date(account.quotaCheckedAt || q?.checkedAt))}${kv("ChatGPT 账号", q?.chatgpt?.email)}${kv("ChatGPT 绑定时间", date(q?.chatgpt?.connectedAt))}${kv("ChatGPT 凭证", account.chatgptCredential?.imported ? `${account.chatgptCredential.email || "已导入"} · ${account.chatgptCredential.plan || "未知套餐"} · ${account.chatgptCredential.expired ? "已过期" : `有效至 ${date(account.chatgptCredential.expiresAt)}`}` : "未导入")}${kv("5h 剩余", typeof q?.chatgptUsage?.primary?.remainingPercent === "number" ? `${q.chatgptUsage.primary.remainingPercent}%，${date(q.chatgptUsage.primary.resetAt)} 重置` : null)}${kv("7d 剩余", typeof q?.chatgptUsage?.secondary?.remainingPercent === "number" ? `${q.chatgptUsage.secondary.remainingPercent}%，${date(q.chatgptUsage.secondary.resetAt)} 重置` : null)}${kv("积分", q?.chatgptUsage?.credits ? (q.chatgptUsage.credits.unlimited ? "不限" : num(q.chatgptUsage.credits.balance)) : null)}${kv("重置次数", Number.isSafeInteger(q?.chatgptUsage?.resetCredits?.availableCount) ? `${q.chatgptUsage.resetCredits.availableCount} 次${q.chatgptUsage.resetCredits.expiresAt ? `，最近 ${date(q.chatgptUsage.resetCredits.expiresAt)} 到期` : ""}` : null)}${kv("已用（按 API 价折算）", account.cost?.last7d ? `5h ${usd(account.cost.last5h?.usd)} · 7d ${usd(account.cost.last7d.usd)}（${num(account.cost.last7d.requests)} 次请求）` : null)}${kv("Kilo 余额", typeof q?.balance === "number" ? `$${num(q.balance)}` : null)}${kv("BYOK 可用模型", q?.byok?.models?.length ? q.byok.models.join(", ") : null)}${kv("最近错误", account.lastError || "无已报告错误")}${q?.errors?.length ? kv("状态查询错误", q.errors) : ""}</dl><div class="note">推理经 Kilo 网关（ai-gateway.kilo.ai），由 Kilo 路由到此账号绑定的 ChatGPT 订阅。请先在 <a href="https://app.kilo.ai/byok" target="_blank" rel="noopener noreferrer">app.kilo.ai/byok</a> 绑定 ChatGPT，再点“查询状态”。未绑定或模型不在 BYOK 列表时，网关拒绝调度此账号，避免扣 Kilo 余额。</div><div class="actions">${button("编辑账号", "edit", account.id)}${button("Kilo 设备授权", "login", account.id)}${button("查询状态", "quota", account.id)}${button(account.chatgptCredential?.imported ? "更新 ChatGPT 凭证" : "导入 ChatGPT 凭证", "chatgpt-import", account.id)}${account.chatgptCredential?.imported ? button("移除 ChatGPT 凭证", "chatgpt-remove", account.id) : ""}${button("启动", "start", account.id)}${button("停止", "stop", account.id)}${button(account.enabled === false ? "启用调度" : "禁用调度", "toggle", account.id)}${button("删除账号", "delete", account.id, "danger")}</div>`,
   );
   const verify = document.createElement("button");
   verify.type = "button";
@@ -1077,6 +1079,12 @@ async function action(name, id, target) {
       }
       break;
     }
+    case "chatgpt-resets": {
+      const result = await api(`${accountPath(id)}/reset-credits`, { method: "POST", body: {} });
+      toast(`可用重置次数：${result.resetCredits?.availableCount ?? "未知"}`);
+      await load();
+      break;
+    }
     case "chatgpt-import": {
       chatgptImportModal(id);
       break;
@@ -1170,7 +1178,7 @@ async function action(name, id, target) {
       const requestId = crypto.randomUUID();
       confirmAction(
         "不可撤销：重置额度",
-        `重置账号「${a?.name || id}」将消耗真实重置权益。可用次数：${text(a?.quota?.resetCredits?.availableCount)}。该操作不可撤销，实际是否可重置由服务端验证。`,
+        `重置账号「${a?.name || id}」的 ChatGPT 额度将消耗 1 次真实重置权益。当前可用次数：${text(a?.quota?.chatgptUsage?.resetCredits?.availableCount)}。该操作不可撤销；服务端会先确认有可用次数再执行。`,
         (signal) =>
           api(`${accountPath(id)}/reset`, {
             method: "POST",

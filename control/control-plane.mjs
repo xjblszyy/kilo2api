@@ -250,7 +250,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       }
     }
 
-    const match = path.match(/^\/admin\/control\/accounts\/([\w-]+)(?:\/(login|quota|credits|reset|start|stop|verify|chatgpt))?$/)
+    const match = path.match(/^\/admin\/control\/accounts\/([\w-]+)(?:\/(login|quota|credits|reset|reset-credits|start|stop|verify|chatgpt))?$/)
     if (!match) return sendError(res, { status: 404, code: "not_found", message: "not found" })
     const [, id, action] = match
     if (hidden.has(id)) return sendError(res, { status: 404, code: "account_not_found", message: "account not found" })
@@ -358,7 +358,20 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       if (locks.has(id)) throw failure(409, "account_busy", "account mutation is active")
       return sendJSON(res, 200, { quota: await refreshQuota(id) })
     }
-    if (["credits", "reset"].includes(action)) throw failure(410, "unsupported_for_kilo", "Kilo 账号不支持 ChatGPT Credits 开关或重置卡操作")
+    if (action === "credits") throw failure(410, "unsupported_for_kilo", "Kilo 账号不支持 ChatGPT Credits 开关")
+    // Reset cards are read and consumed with the account's imported ChatGPT credential.
+    const chatgptFor = () => {
+      const credential = store.getChatGptAuth(id)
+      if (!credential) throw failure(409, "chatgpt_credential_required", "请先导入该账号的 ChatGPT 凭证")
+      if (credential.expires && credential.expires <= Date.now()) throw failure(409, "chatgpt_token_expired", "ChatGPT 凭证已过期，请重新导入")
+      return credential
+    }
+    if (action === "reset-credits" && method === "POST") {
+      const resetCredits = await quota.resetCredits({ ...await authOptions(account), chatgpt: chatgptFor() })
+      const current = store.getAccount(id).quota
+      if (current?.chatgptUsage && !current.chatgptUsage.error) store.updateAccount(id, { quota: { ...current, chatgptUsage: { ...current.chatgptUsage, resetCredits } } })
+      return sendJSON(res, 200, { resetCredits })
+    }
     if (action === "chatgpt") {
       if (method === "DELETE") {
         store.setChatGptAuth(id, null)
@@ -379,6 +392,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       const body = object(await readJSON(req))
       if (body.confirm !== true || typeof body.requestId !== "string" || !/^[a-zA-Z0-9_-]{16,100}$/.test(body.requestId)) throw new RequestError("operation requires confirm=true and a unique requestId")
       if (action === "credits" && typeof body.enabled !== "boolean") throw new RequestError("enabled must be a boolean")
+      if (action === "reset") chatgptFor() // fail before recording an operation
       const actionName = action === "credits" ? `credits:${body.enabled}` : "reset"
       const uncertain = store.uncertainAction(id)
       if (uncertain && uncertain.requestId !== body.requestId) throw failure(409, "operation_unconfirmed", "an earlier account operation has an uncertain result; verify it externally and acknowledge its record before starting another")
@@ -388,12 +402,12 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       catch (err) { store.finishAction(body.requestId, { status: "failed", result: { code: "account_busy" } }); throw err }
       locks.add(id)
       try {
-        const options = { ...await authOptions(account), enabled: body.enabled, requestId: body.requestId }
+        const options = { ...await authOptions(account), enabled: body.enabled, requestId: body.requestId, ...(action === "reset" ? { chatgpt: chatgptFor() } : {}) }
         const result = action === "credits" ? await quota.setCredits(options) : await quota.reset(options)
         const record = store.finishAction(body.requestId, { status: result.status, result })
         store.audit({ accountId: id, action: actionName, status: result.status, details: { requestId: body.requestId } })
-        // Do not show pre-mutation quota as if it were a fresh official result.
-        store.updateAccount(id, { quota: null, quotaCheckedAt: null })
+        // Never show pre-mutation quota as fresh: re-read it (keeps the Kilo/BYOK snapshot).
+        await refreshQuota(id).catch(() => store.updateAccount(id, { quota: { ...(store.getAccount(id).quota ?? {}), chatgptUsage: null } }))
         return sendJSON(res, 200, { ...result, action: record })
       } catch (err) {
         store.finishAction(body.requestId, { status: "failed", result: { code: /^[a-z_]+$/.test(err.code ?? "") ? err.code : "operation_failed" } })
