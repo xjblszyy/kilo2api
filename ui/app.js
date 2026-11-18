@@ -504,8 +504,14 @@ function modelsView() {
   const catalog = state.data.models;
   if (!catalog?.models) return section("全局模型列表", empty("模型目录不可用", "请刷新后重试。"));
   const selected = state.modelSelection ?? new Set();
-  const rows = catalog.models.map((model) => `<tr><td><input type="checkbox" data-action="toggle-model" data-id="${esc(model.id)}" aria-label="启用 ${esc(model.name || model.id)}" ${selected.has(model.id) ? "checked" : ""}></td><td><strong>${esc(model.name || model.id)}</strong>${model.id === catalog.defaultModel ? ` ${badge("默认", "good")}` : ""}</td><td class="mono">${esc(model.id)}</td><td>${badge(model.available === false ? "目录外配置" : "目录可用", model.available === false ? "" : "good")}</td></tr>`).join("");
-  return `<div class="note"><strong>全局模型白名单 · 对所有账号生效</strong><p>保存后，仅勾选的模型能用于 Chat、Responses、压缩及模型验证；清空后将阻止全部模型调用。禁用当前默认模型时，会自动选择第一个已启用模型作为默认值。</p><p>${catalog.selectionConfigured ? "当前已启用白名单，未勾选模型会由后端拒绝。" : "当前尚未设置白名单，默认放行目录模型；保存后开始严格限制。"}</p></div>${section("模型目录", rows ? table(["启用", "模型名称", "模型 ID", "目录状态"], rows) : empty("当前目录为空", "请检查 Kilo provider 连接状态。"), `<div class="actions"><span id="model-selection-count" class="hint">已选 ${selected.size} / ${catalog.models.length}</span>${button("全选", "select-all-models", "", "small")}${button("清空", "clear-models", "", "small")}${button("保存启用模型", "save-models", "", "primary small")}</div>`)}<p class="hint">模型目录不等于账号权限；具体模型是否可用仍以真实验证结果为准。勾选不会发起模型请求或消耗额度。</p>`;
+  const status = (model) => model.available === false ? badge("目录外配置") : model.usable === false ? badge("账号不可用", "bad") : model.usable ? badge("账号可用", "good") : badge("目录可用", "good");
+  const row = (model) => `<tr><td><input type="checkbox" data-action="toggle-model" data-id="${esc(model.id)}" aria-label="启用 ${esc(model.name || model.id)}" ${selected.has(model.id) ? "checked" : ""}></td><td><strong>${esc(model.name || model.id)}</strong>${model.id === catalog.defaultModel ? ` ${badge("默认", "good")}` : ""}</td><td class="mono">${esc(model.id)}</td><td>${status(model)}</td></tr>`;
+  const heads = ["启用", "模型名称", "模型 ID", "状态"];
+  const folded = catalog.models.filter((model) => model.usable === false && !model.enabled);
+  const shown = catalog.models.filter((model) => !folded.includes(model));
+  const rest = folded.length ? `<details class="model-fold"><summary>其余 ${num(folded.length)} 个模型：所有账号都不可用</summary>${table(heads, folded.map(row).join(""))}</details>` : "";
+  const content = catalog.models.length ? `${shown.length ? table(heads, shown.map(row).join("")) : ""}${rest}` : empty("当前目录为空", "请检查 Kilo provider 连接状态。");
+  return `<div class="note"><strong>全局模型白名单 · 对所有账号生效</strong><p>保存后，仅勾选的模型能用于 Chat、Responses、压缩及模型验证；清空后将阻止全部模型调用。禁用当前默认模型时，会自动选择第一个已启用模型作为默认值。</p><p>${catalog.selectionConfigured ? "当前已启用白名单，未勾选模型会由后端拒绝。" : "当前尚未设置白名单，默认放行目录模型；保存后开始严格限制。"}</p></div>${section("模型目录", content, `<div class="actions"><span id="model-selection-count" class="hint">已选 ${selected.size} / ${catalog.models.length}</span>${button("全选可用", "select-all-models", "", "small")}${button("清空", "clear-models", "", "small")}${button("保存启用模型", "save-models", "", "primary small")}</div>`)}<p class="hint">“账号可用”依据各账号最近一次状态查询中 ChatGPT BYOK 可用的模型；具体是否可用仍以真实验证结果为准。勾选不会发起模型请求或消耗额度。</p>`;
 }
 async function saveSettings(event) {
   event.preventDefault();
@@ -943,7 +949,7 @@ async function action(name, id, target) {
       break;
     }
     case "select-all-models":
-      state.modelSelection = new Set((state.data.models?.models ?? []).map((model) => model.id));
+      state.modelSelection = new Set((state.data.models?.models ?? []).filter((model) => model.usable !== false).map((model) => model.id));
       render();
       break;
     case "clear-models":

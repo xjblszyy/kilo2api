@@ -285,6 +285,15 @@ test("generation concurrency is shared by all accounts including verification", 
   assert.equal(plane.active(accounts[0].id), 0)
 })
 
+test("the catalog marks models no account's BYOK link can serve", async (t) => {
+  const { request, store } = fixture(t, { getModels: async () => [{ id: "test" }, { id: "both" }, { id: "none" }] })
+  assert.deepEqual((await request("GET", "/admin/control/models")).body.models.map((m) => m.usable), [null, null, null])
+  const one = store.createAccount({ name: "one", authState: "ready" }), two = store.createAccount({ name: "two", authState: "ready" })
+  store.updateAccount(one.id, { quota: { provider: "kilo", byok: { connected: true, models: ["test", "both"] } } })
+  store.updateAccount(two.id, { quota: { provider: "kilo", byok: { connected: true, models: ["both"] } } })
+  assert.deepEqual((await request("GET", "/admin/control/models")).body.models.map((m) => [m.id, m.usable]), [["test", true], ["both", true], ["none", false]])
+})
+
 test("global model selection marks the catalog and rejects disallowed models for every account", async (t) => {
   let generated = 0
   const { plane, request, store } = fixture(t, { config: { allowedModels: ["test"] }, getModels: async () => [{ id: "test", name: "Test" }, { id: "blocked", name: "Blocked" }], runtimes: { async *runTurn() { generated++; yield { type: "done", finish: "stop" } } } })

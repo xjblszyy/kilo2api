@@ -394,6 +394,18 @@ nav button.active svg {
 .table-wrap {
   overflow-x: auto;
 }
+.model-fold {
+  border-top: 1px solid var(--line);
+}
+.model-fold > summary {
+  padding: 14px 20px;
+  font-size: 12px;
+  color: var(--muted);
+  cursor: pointer;
+}
+.model-fold[open] > summary {
+  border-bottom: 1px solid var(--line);
+}
 table {
   width: 100%;
   border-collapse: collapse;

@@ -181,8 +181,12 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     }
     if (method === "GET" && path === `${root}/models`) {
       const catalog = getModels ? await getModels() : [{ id: config.model, name: config.model }]
-      const models = catalog.filter((model) => typeof model.id === "string").map((model) => ({ id: model.id, name: typeof model.name === "string" ? model.name : model.id, enabled: !Array.isArray(config.allowedModels) || config.allowedModels.includes(model.id), available: true }))
-      for (const id of config.allowedModels ?? []) if (!models.some((model) => model.id === id)) models.push({ id, name: id, enabled: true, available: false })
+      // usable: some account's linked ChatGPT can serve it (null when no account reports BYOK models).
+      const reported = visible().map((account) => account.quota?.byok?.models).filter(Array.isArray)
+      const byok = reported.length ? new Set(reported.flat()) : null
+      const usable = (id) => byok ? byok.has(id) : null
+      const models = catalog.filter((model) => typeof model.id === "string").map((model) => ({ id: model.id, name: typeof model.name === "string" ? model.name : model.id, enabled: !Array.isArray(config.allowedModels) || config.allowedModels.includes(model.id), available: true, usable: usable(model.id) }))
+      for (const id of config.allowedModels ?? []) if (!models.some((model) => model.id === id)) models.push({ id, name: id, enabled: true, available: false, usable: usable(id) })
       return sendJSON(res, 200, { defaultModel: config.model, selectionConfigured: Array.isArray(config.allowedModels), models })
     }
     if (method === "GET" && path === `${root}/accounts`) return sendJSON(res, 200, { accounts: visible().map(accountView) })
