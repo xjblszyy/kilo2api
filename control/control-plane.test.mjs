@@ -332,6 +332,43 @@ test("accounts whose ChatGPT plan limit is recorded are skipped until reset", as
   assert.equal(plane.selectAccount({ model: "test", quotaProbe: true }, limited.id).accountId, limited.id)
 })
 
+test("an exhausted ChatGPT window from the imported credential pauses scheduling until it resets", async (t) => {
+  const { plane, request, store } = fixture(t)
+  const usage = (chatgptUsage) => ({ quota: { provider: "kilo", byok: { connected: true, models: ["test"] }, chatgpt: { state: "connected" }, chatgptUsage } })
+  const exhausted = store.createAccount({ name: "exhausted", authState: "ready" })
+  store.updateAccount(exhausted.id, usage({ primary: { remainingPercent: 0, resetAt: Date.now() + 3600_000 }, secondary: { remainingPercent: 40, resetAt: Date.now() + 86400_000 }, checkedAt: Date.now() }))
+  const flagged = store.createAccount({ name: "flagged", authState: "ready" })
+  store.updateAccount(flagged.id, usage({ limitReached: true, primary: { remainingPercent: 3 }, checkedAt: Date.now() }))
+  const reset = store.createAccount({ name: "reset", authState: "ready" })
+  store.updateAccount(reset.id, usage({ primary: { remainingPercent: 0, resetAt: Date.now() - 1000 }, checkedAt: Date.now() - 3600_000 }))
+  for (let i = 0; i < 3; i++) assert.equal(plane.selectAccount({ model: "test" }).accountId, reset.id)
+  assert.throws(() => plane.selectAccount({ model: "test" }, exhausted.id), (err) => err.code === "chatgpt_usage_limit")
+  const views = Object.fromEntries((await request("GET", "/admin/control/accounts")).body.accounts.map((a) => [a.name, a.scheduling]))
+  assert.equal(views.exhausted.state, "paused")
+  assert.equal(views.exhausted.reason, "chatgpt_usage_limit")
+  assert.ok(views.exhausted.until > Date.now())
+  assert.equal(views.flagged.state, "paused")
+  assert.deepEqual(views.reset, { state: "active" })
+})
+
+test("an upstream 429 shows the account as paused, not merely enabled", async (t) => {
+  const { request, store } = fixture(t)
+  const account = store.createAccount({ name: "a", authState: "ready" })
+  store.updateAccount(account.id, { quota: { allowed: false, limitReached: true } })
+  const view = (await request("GET", "/admin/control/accounts")).body.accounts[0]
+  assert.equal(view.enabled, true)
+  assert.deepEqual(view.scheduling, { state: "paused", reason: "account_rate_limited", until: null })
+})
+
+test("a quota refresh keeps unexpired per-model parks", async (t) => {
+  const { plane, request, store } = fixture(t)
+  const account = store.createAccount({ name: "a", authState: "ready" })
+  store.updateAccount(account.id, { quota: { modelLimits: { test: Date.now() + 600_000, old: Date.now() - 1000 } } })
+  await request("POST", `/admin/control/accounts/${account.id}/quota`)
+  assert.deepEqual(Object.keys(store.getAccount(account.id).quota.modelLimits), ["test"])
+  assert.throws(() => plane.selectAccount({ model: "test" }), (err) => err.status === 503)
+})
+
 test("usage is paginated newest first with total and clamped page", async (t) => {
   const { request, store } = fixture(t)
   for (let i = 1; i <= 25; i++) store.recordUsage({ protocol: "chat", model: `m${i}`, status: "completed" })
