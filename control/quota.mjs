@@ -112,8 +112,8 @@ export function parseChatGptCredential(data, { email } = {}) {
     }
   }).filter(Boolean)
   if (!parsed.length) throw new RequestError("未找到有效的 ChatGPT access token（需由 auth.openai.com 签发）")
-  const match = email ? parsed.find((item) => item.email?.toLowerCase() === email.toLowerCase()) : parsed[0]
-  if (!match) throw Object.assign(new RequestError(`凭证中的 ChatGPT 账号与该 Kilo 账号绑定的 ${email} 不一致`), { status: 409, code: "chatgpt_identity_mismatch" })
+  // Prefer the identity linked to the Kilo account, but accept any other one.
+  const match = (email && parsed.find((item) => item.email?.toLowerCase() === email.toLowerCase())) || parsed[0]
   if (match.expires && match.expires <= Date.now()) throw Object.assign(new RequestError("ChatGPT access token 已过期，请导出新的凭证"), { status: 409, code: "chatgpt_token_expired" })
   return match
 }

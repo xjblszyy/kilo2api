@@ -329,7 +329,8 @@ const usd = (value) => typeof value === "number" ? `$${value < 1 ? value.toFixed
 function chatgptUsageView(account) {
   const q = account.quota, cred = account.chatgptCredential, u = q?.chatgptUsage;
   const cost = account.cost ?? {};
-  const costLine = `<div class="quota-meta">已用（按 API 价折算）5h ${esc(usd(cost.last5h?.usd))} · 7d ${esc(usd(cost.last7d?.usd))}</div>`;
+  const mismatch = cred?.mismatch ? `<div class="quota-meta">${badge("凭证账号不一致", "bad")} 凭证为 ${esc(cred.email || "未知")}，Kilo 绑定 ${esc(cred.linkedEmail || "未知")}；额度仅供参考，不参与调度判断</div>` : "";
+  const costLine = `${mismatch}<div class="quota-meta">已用（按 API 价折算）5h ${esc(usd(cost.last5h?.usd))} · 7d ${esc(usd(cost.last7d?.usd))}</div>`;
   if (!cred?.imported) return `<div class="actions">${button("导入 ChatGPT 凭证", "chatgpt-import", account.id, "small primary")}</div><div class="quota-meta">导入后显示 5h / 7d 剩余额度与积分</div>${costLine}`;
   if (cred.expired || u?.error === "credential_rejected")
     return `${badge(cred.expired ? "凭证已过期" : "凭证被拒绝", "bad")}<div class="actions">${button("重新导入", "chatgpt-import", account.id, "small")}</div>${costLine}`;

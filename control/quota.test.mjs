@@ -107,7 +107,9 @@ test("ChatGPT credentials parse from sub2api, Codex and bare-token forms using t
     assert.deepEqual({ ...c, access: c.access === token }, { access: true, accountId: "acct-real", email: "me@example.com", plan: "plus", expires: c.expires })
     assert.ok(!("refresh" in c), "refresh tokens are never kept")
   }
-  assert.throws(() => parseChatGptCredential(token, { email: "other@example.com" }), (e) => e.code === "chatgpt_identity_mismatch")
+  assert.equal(parseChatGptCredential(token, { email: "other@example.com" }).email, "me@example.com")
+  const both = { accounts: [{ access_token: access("first@example.com") }, { access_token: access("linked@example.com") }] }
+  assert.equal(parseChatGptCredential(both, { email: "linked@example.com" }).email, "linked@example.com")
   assert.throws(() => parseChatGptCredential(access("me@example.com", 1)), (e) => e.code === "chatgpt_token_expired")
   assert.throws(() => parseChatGptCredential(jwt({ iss: "https://evil.example" })), /auth\.openai\.com/)
 })

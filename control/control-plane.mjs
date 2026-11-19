@@ -33,9 +33,10 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     }
     return { usd: Math.round(usd * 1e6) / 1e6, requests, unpriced }
   }
-  const chatgptView = (id) => {
-    const auth = store.getChatGptAuth(id)
-    return auth ? { imported: true, email: auth.email, plan: auth.plan, expiresAt: auth.expires, expired: Boolean(auth.expires && auth.expires <= Date.now()), importedAt: auth.importedAt } : { imported: false }
+  const sameIdentity = (a, b) => !a || !b || a.toLowerCase() === b.toLowerCase()
+  const chatgptView = (account) => {
+    const auth = store.getChatGptAuth(account.id), linked = account.quota?.chatgpt?.email
+    return auth ? { imported: true, email: auth.email, plan: auth.plan, expiresAt: auth.expires, expired: Boolean(auth.expires && auth.expires <= Date.now()), importedAt: auth.importedAt, mismatch: !sameIdentity(auth.email, linked), linkedEmail: linked ?? null } : { imported: false }
   }
   // Why an account is out of rotation for every model, and when it returns
   // (until: null means only a quota refresh or a verified request clears it).
@@ -51,9 +52,10 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       if (Number.isFinite(until) && until > now) return { code: "chatgpt_usage_limit", until }
     }
     // The imported ChatGPT credential reports the subscription windows directly;
-    // without a reset time, re-admit traffic 15 minutes after the reading.
+    // without a reset time, re-admit traffic 15 minutes after the reading. A
+    // credential for another ChatGPT account says nothing about this one.
     const usage = q.chatgptUsage
-    if (usage && !usage.error) {
+    if (usage && !usage.error && !usage.foreign) {
       const exhausted = [usage.primary, usage.secondary].filter((w) => typeof w?.remainingPercent === "number" && w.remainingPercent <= 0)
       if (exhausted.length || usage.limitReached === true || usage.allowed === false) {
         const resets = exhausted.map((w) => w.resetAt).filter(Number.isFinite)
@@ -71,7 +73,7 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
     const pause = pauseOf(account)
     return pause ? { state: "paused", reason: pause.code, until: pause.until } : { state: "active" }
   }
-  const accountView = (account) => ({ ...account, scheduling: scheduling(account), runtime: runtimes.status(account.id), chatgptCredential: chatgptView(account.id), cost: { last5h: costSince(account, 5 * 3600_000), last7d: costSince(account, 7 * 86400_000) } })
+  const accountView = (account) => ({ ...account, scheduling: scheduling(account), runtime: runtimes.status(account.id), chatgptCredential: chatgptView(account), cost: { last5h: costSince(account, 5 * 3600_000), last7d: costSince(account, 7 * 86400_000) } })
   const assertIdle = (id) => {
     if (locks.has(id) || runtimes.busy(id) || (live.get(id) ?? 0) > 0) throw failure(409, "account_busy", "account has active requests or authorization")
   }
@@ -125,7 +127,8 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
 
   async function refreshQuota(id) {
     const chatgpt = store.getChatGptAuth(id)
-    const query = await quota.query({ ...await authOptions(store.getAccount(id)), ...(chatgpt && !(chatgpt.expires && chatgpt.expires <= Date.now()) ? { chatgpt } : {}) })
+    let query = await quota.query({ ...await authOptions(store.getAccount(id)), ...(chatgpt && !(chatgpt.expires && chatgpt.expires <= Date.now()) ? { chatgpt } : {}) })
+    if (query.chatgptUsage && chatgpt && !sameIdentity(chatgpt.email, query.chatgpt?.email)) query = { ...query, chatgptUsage: { ...query.chatgptUsage, foreign: true } }
     // Per-model parks come from live 429s that no status endpoint reports.
     const parked = Object.entries(store.getAccount(id).quota?.modelLimits ?? {}).filter(([, until]) => until > Date.now())
     const snapshot = parked.length ? { ...query, modelLimits: Object.fromEntries(parked) } : query
@@ -415,10 +418,10 @@ export function createControlPlane({ store, runtimes, quota, config, defaultProx
       }
       if (method !== "POST") throw new RequestError("unsupported method")
       const body = object(await readJSON(req))
-      // Only the ChatGPT identity linked to this Kilo account is accepted.
-      const credential = parseChatGptCredential(body.data, { email: account.quota?.chatgpt?.email ?? undefined })
+      const linked = account.quota?.chatgpt?.email ?? undefined
+      const credential = parseChatGptCredential(body.data, { email: linked })
       store.setChatGptAuth(id, { ...credential, importedAt: Date.now() })
-      store.audit({ accountId: id, action: "chatgpt_credential.import", status: "completed", details: { email: credential.email, plan: credential.plan } })
+      store.audit({ accountId: id, action: "chatgpt_credential.import", status: "completed", details: { email: credential.email, plan: credential.plan, mismatch: !sameIdentity(credential.email, linked) } })
       try { await refreshQuota(id) } catch { /* imported; status refresh can be retried */ }
       return sendJSON(res, 200, { account: accountView(store.getAccount(id)) })
     }
